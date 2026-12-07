@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::types::{CharacterStatus, CreditUsage, JellyRewards, Room};
+use crate::types::{AgentRequest, CharacterStatus, CreditUsage, JellyRewards, Room};
 
 /// One parsed SSE frame. `data` is the raw payload, lines joined with `\n`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -201,6 +201,18 @@ pub enum ChatEvent {
         emoji: String,
         at: f64,
         prev_seq: i64,
+    },
+    /// An interactive request card (`choice`, `card`, `otp`, `login`, `browser`).
+    AgentRequest {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<AgentRequest>,
     },
 }
 

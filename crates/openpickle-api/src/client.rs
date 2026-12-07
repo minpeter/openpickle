@@ -25,6 +25,7 @@ use crate::types::*;
 use crate::{ApiError, Error, Result};
 
 pub const DEFAULT_BASE_URL: &str = "https://character-api-prod.picklemem.com";
+pub const ENDPOINT_RESOLVER_URL: &str = "https://pickle.com/api/backend-endpoints";
 
 /// Bodies larger than this are parsed on the blocking pool so a 2 MB UI bundle does not hold up
 /// the async runtime.
@@ -90,6 +91,57 @@ impl ClientProfile {
             vocabulary: "6d926b057792cf46".into(),
         }
     }
+
+    /// Starts from [`ClientProfile::ios`] and applies optional `PICKLE_APP_*` environment overrides
+    /// (`PICKLE_APP_VERSION`, `PICKLE_APP_BUILD`, `PICKLE_LANGUAGE`, `PICKLE_TIMEZONE`,
+    /// `PICKLE_DEVICE_REGION`, `PICKLE_STOREFRONT`).
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let mut profile = Self::ios();
+        if let Some(version) = lookup("PICKLE_APP_VERSION")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            profile.app_version = version;
+        }
+        if let Some(build) = lookup("PICKLE_APP_BUILD")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            profile.user_agent = format!("Pickle/{build} CFNetwork/3860.700.1 Darwin/25.6.0");
+            profile.app_build = build;
+        }
+        if let Some(lang) = lookup("PICKLE_LANGUAGE")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            profile.language = lang;
+        }
+        if let Some(tz) = lookup("PICKLE_TIMEZONE")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            profile.timezone = tz;
+        }
+        if let Some(region) = lookup("PICKLE_DEVICE_REGION")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            profile.device_region = region;
+        }
+        if let Some(storefront) = lookup("PICKLE_STOREFRONT") {
+            let trimmed = storefront.trim();
+            profile.storefront_country = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            };
+        }
+        profile
+    }
 }
 
 impl Default for ClientProfile {
@@ -102,6 +154,25 @@ impl Default for ClientProfile {
 /// `login_session_token`: the one that was sent is spent, and a lost token ends the login session.
 pub type RotateCallback = Arc<dyn Fn(&LoginSessionRefresh) -> io::Result<()> + Send + Sync>;
 
+/// Snapshot of persisted session credentials reloaded while holding a cross-process lock.
+#[derive(Clone, Debug, Default)]
+pub struct SessionSnapshot {
+    pub refresh_token: String,
+    pub access_token: Option<String>,
+}
+
+/// Exclusive cross-process lock guard held across `POST /api/login-sessions/refresh` and persist.
+pub trait SessionLockGuard: Send {
+    /// Re-reads the latest persisted session while the lock is held.
+    fn reload(&self) -> io::Result<Option<SessionSnapshot>>;
+    /// Atomically persists the rotated session while the lock is still held.
+    fn save_rotation(&self, refresh: &LoginSessionRefresh) -> io::Result<()>;
+}
+
+/// Acquires an exclusive cross-process lock before rotating a single-use `ls_…` token.
+pub type ExternalSessionLocker =
+    Arc<dyn Fn() -> io::Result<Box<dyn SessionLockGuard>> + Send + Sync>;
+
 /// Asked for an access token before every request.
 pub type TokenProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
@@ -113,6 +184,7 @@ pub struct LoginSession {
     /// is a minute from expiry so the first request needs no refresh.
     pub access_token: Option<String>,
     pub on_rotate: RotateCallback,
+    pub external_locker: Option<ExternalSessionLocker>,
 }
 
 impl LoginSession {
@@ -124,6 +196,7 @@ impl LoginSession {
             token: token.into(),
             access_token: None,
             on_rotate: Arc::new(on_rotate),
+            external_locker: None,
         }
     }
 
@@ -138,6 +211,15 @@ impl LoginSession {
 
     pub fn with_access_token(mut self, jwt: impl Into<String>) -> Self {
         self.access_token = Some(jwt.into());
+        self
+    }
+
+    /// Coordinates refresh token rotation across multiple OS processes sharing one session file.
+    pub fn with_external_locker(
+        mut self,
+        locker: impl Fn() -> io::Result<Box<dyn SessionLockGuard>> + Send + Sync + 'static,
+    ) -> Self {
+        self.external_locker = Some(Arc::new(locker));
         self
     }
 }
@@ -319,6 +401,7 @@ enum Bearer {
     Session {
         state: Arc<tokio::sync::Mutex<SessionState>>,
         on_rotate: RotateCallback,
+        external_locker: Option<ExternalSessionLocker>,
         closing: AtomicBool,
     },
 }
@@ -326,6 +409,7 @@ enum Bearer {
 struct SessionState {
     refresh_token: String,
     access: Option<SessionAccess>,
+    last_rejected: Option<HeaderValue>,
     /// A refresh whose new token the rotation callback could not store. It is offered to the
     /// callback again before anything else, and its access token is not used until then.
     unsaved: Option<LoginSessionRefresh>,
@@ -445,9 +529,11 @@ impl PickleClient {
                     state: Arc::new(tokio::sync::Mutex::new(SessionState {
                         refresh_token: session.token,
                         access,
+                        last_rejected: None,
                         unsaved: None,
                     })),
                     on_rotate: session.on_rotate,
+                    external_locker: session.external_locker,
                     closing: AtomicBool::new(false),
                 }
             }
@@ -544,6 +630,108 @@ impl PickleClient {
     pub async fn login_with_kakao_id_token(&self, id_token: &str) -> Result<KakaoLoginOutcome> {
         let options = self.sign_in_options()?.json(&json!({
             "provider": "kakao", "kind": "id_token", "id_token": id_token,
+        }))?;
+        self.request(Method::POST, "/api/login-sessions", options)
+            .await
+    }
+
+    /// Starts a Stytch PKCE OAuth flow (Sign in with Apple or Google).
+    pub fn request_stytch_authorize_url(
+        &self,
+        config: &crate::stytch::StytchConfig,
+        provider: crate::stytch::StytchOAuthProvider,
+    ) -> std::result::Result<crate::stytch::StytchAuthorization, crate::stytch::StytchError> {
+        config.authorize(provider)
+    }
+
+    /// Exchanges a Stytch OAuth callback token + PKCE verifier for a Stytch `session_jwt`.
+    pub async fn exchange_stytch_token(
+        &self,
+        config: &crate::stytch::StytchConfig,
+        token: &str,
+        verifier: &str,
+    ) -> std::result::Result<String, crate::stytch::StytchError> {
+        config.exchange_token(token, verifier).await
+    }
+
+    /// Trades a native Apple `identityToken` (supplied by the caller — only the entitled iOS
+    /// app can mint one) for a Stytch `session_jwt`; see
+    /// [`crate::stytch::StytchConfig::authenticate_apple_id_token`].
+    pub async fn authenticate_stytch_apple_id_token(
+        &self,
+        config: &crate::stytch::StytchConfig,
+        identity_token: &str,
+        nonce: Option<&str>,
+    ) -> std::result::Result<String, crate::stytch::StytchError> {
+        config
+            .authenticate_apple_id_token(identity_token, nonce)
+            .await
+    }
+
+    /// Starts an unauthenticated Stytch primary Passkey (WebAuthn) authentication ceremony.
+    pub async fn start_stytch_passkey(
+        &self,
+        config: &crate::stytch::StytchConfig,
+    ) -> std::result::Result<crate::stytch::PasskeyChallenge, crate::stytch::StytchError> {
+        config.start_passkey_auth().await
+    }
+
+    /// Completes a Stytch Passkey assertion and returns a Stytch `session_jwt`.
+    pub async fn authenticate_stytch_passkey(
+        &self,
+        config: &crate::stytch::StytchConfig,
+        public_key_credential_json: &str,
+    ) -> std::result::Result<String, crate::stytch::StytchError> {
+        config
+            .authenticate_passkey(public_key_credential_json)
+            .await
+    }
+
+    /// `POST /api/login-sessions/passkey-options`: starts a Pickle Passkey sign-in.
+    ///
+    /// The endpoint requires a JSON body (`{}` is accepted) and answers `{"options": …}`. Uses the
+    /// ordinary app identity headers ([`Auth::App`]); a `403` is reported, never worked around —
+    /// Pickle's edge refuses automated clients from some networks, so the CLI can be given the
+    /// options instead.
+    pub async fn start_passkey_auth(&self) -> Result<crate::passkey::PasskeyChallenge> {
+        let options = self.sign_in_options()?.json(&json!({}))?;
+        let path = crate::passkey::PASSKEY_OPTIONS_PATH;
+        let response = self.send(Method::POST, path, options).await?;
+        let body = response.bytes().await?;
+        Ok(crate::passkey::PasskeyChallenge::from_options_response(
+            &body,
+            crate::passkey::PASSKEY_RP_ID,
+        )?)
+    }
+
+    /// `POST /api/login-sessions` with `{"kind":"passkey","assertion":…}`.
+    ///
+    /// The assertion travels under `assertion`, not `credential`: measured live on 2026-12-07, a
+    /// `credential` key answers `400 invalid_input` at the schema gate, while `assertion` reaches
+    /// signature verification (`401 invalid_proof` for a bad signature). The outcome reuses
+    /// [`SocialLoginOutcome`], so a Passkey account that still hits the phone-number wall arrives
+    /// as `PhoneVerificationRequired` instead of an error.
+    pub async fn login_with_passkey(
+        &self,
+        credential: &str,
+        challenge_id: Option<&str>,
+    ) -> Result<SocialLoginOutcome> {
+        let credential = crate::passkey::credential_body_value(credential)?;
+        let mut body = json!({ "kind": "passkey", "assertion": credential });
+        if let Some(challenge_id) = challenge_id {
+            body["challenge_id"] = challenge_id.into();
+        }
+        let options = self.sign_in_options()?.json(&body)?;
+        self.request(Method::POST, "/api/login-sessions", options)
+            .await
+    }
+
+    /// `POST /api/login-sessions`: trades a Stytch `session_jwt` (from Apple or Google sign-in)
+    /// for a Pickle login session.
+    pub async fn login_with_stytch_session(&self, session_jwt: &str) -> Result<SocialLoginOutcome> {
+        let options = self.sign_in_options()?.json(&json!({
+            "kind": "stytch_session",
+            "session_jwt": session_jwt,
         }))?;
         self.request(Method::POST, "/api/login-sessions", options)
             .await
@@ -796,6 +984,29 @@ impl PickleClient {
         let path = format!("/api/attachments/pending/{}", encode_component(upload_id));
         let options = RequestOptions::default().auth(Auth::BearerOnly);
         self.request(Method::DELETE, &path, options).await
+    }
+
+    /// `POST /api/chat/requests/{request_id}/answer`: responds to an interactive `agent_request`
+    /// card (choice selection, confirmation approval/rejection, or OTP submission).
+    pub async fn answer_chat_request(
+        &self,
+        request_id: &str,
+        answer: &ChatRequestAnswer,
+    ) -> Result<serde_json::Value> {
+        let path = format!("/api/chat/requests/{}/answer", encode_component(request_id));
+        self.request(Method::POST, &path, RequestOptions::default().json(answer)?)
+            .await
+    }
+
+    /// `GET /api/chat/requests/{request_id}/live-view`: fetches the live-view payload for a
+    /// browser/interactive request card.
+    pub async fn get_chat_request_live_view(&self, request_id: &str) -> Result<serde_json::Value> {
+        let path = format!(
+            "/api/chat/requests/{}/live-view",
+            encode_component(request_id)
+        );
+        self.request(Method::GET, &path, RequestOptions::default())
+            .await
     }
 
     /// `PUT /api/rooms/{room}/read`: moves this device's read cursor.
@@ -1182,6 +1393,7 @@ impl PickleClient {
     async fn forget_access_token(&self, rejected: &HeaderValue) {
         if let Bearer::Session { state, .. } = &self.inner.bearer {
             let mut state = state.lock().await;
+            state.last_rejected = Some(rejected.clone());
             if state
                 .access
                 .as_ref()
@@ -1208,6 +1420,7 @@ impl PickleClient {
         let Bearer::Session {
             state,
             on_rotate,
+            external_locker,
             closing,
         } = &self.inner.bearer
         else {
@@ -1216,7 +1429,15 @@ impl PickleClient {
         closing.store(true, Ordering::Release);
         let mut state = state.lock().await;
         if let Some(refresh) = state.unsaved.as_ref() {
-            on_rotate(refresh).map_err(Error::Rotate)?;
+            if let Some(locker) = external_locker.clone() {
+                let guard = tokio::task::spawn_blocking(move || locker())
+                    .await
+                    .map_err(|_| Error::RefreshAborted)?
+                    .map_err(Error::Rotate)?;
+                guard.save_rotation(refresh).map_err(Error::Rotate)?;
+            } else {
+                on_rotate(refresh).map_err(Error::Rotate)?;
+            }
             state.unsaved = None;
         }
         Ok(())
@@ -1237,7 +1458,10 @@ impl PickleClient {
             Bearer::Static(header) => Ok(header.clone()),
             Bearer::Provider(provider) => bearer_value(&provider()),
             Bearer::Session {
-                state, on_rotate, ..
+                state,
+                on_rotate,
+                external_locker,
+                ..
             } => {
                 // Holding the lock across the refresh makes it single-flight: two concurrent
                 // refreshes would spend the same token twice. Waiters then see the new token.
@@ -1253,9 +1477,41 @@ impl PickleClient {
                 // server could spend the old token before the new one is stored.
                 let client = self.clone();
                 let on_rotate = on_rotate.clone();
+                let external_locker = external_locker.clone();
                 let refresh = tokio::spawn(async move {
                     state.access = None;
+                    let external_guard = match external_locker {
+                        Some(locker) => {
+                            let guard = tokio::task::spawn_blocking(move || locker())
+                                .await
+                                .map_err(|_| Error::RefreshAborted)?
+                                .map_err(Error::Rotate)?;
+                            Some(guard)
+                        }
+                        None => None,
+                    };
                     loop {
+                        if state.unsaved.is_none()
+                            && let Some(guard) = external_guard.as_ref()
+                            && let Some(snapshot) = guard.reload().map_err(Error::Rotate)?
+                        {
+                            if !snapshot.refresh_token.trim().is_empty() {
+                                state.refresh_token = snapshot.refresh_token.trim().to_owned();
+                            }
+                            if let Some(jwt) = snapshot.access_token
+                                && let Ok(claims) = decode_access_token(&jwt)
+                                && claims.exp - 60 > now_secs()
+                                && let Ok(header) = bearer_value(&jwt)
+                                && state.last_rejected.as_ref() != Some(&header)
+                            {
+                                state.last_rejected = None;
+                                state.access = Some(SessionAccess {
+                                    exp: claims.exp,
+                                    header: header.clone(),
+                                });
+                                return Ok(header);
+                            }
+                        }
                         let (refresh, fresh) = match state.unsaved.take() {
                             Some(refresh) => (refresh, false),
                             None => {
@@ -1268,7 +1524,11 @@ impl PickleClient {
                                 (refresh, true)
                             }
                         };
-                        if let Err(error) = on_rotate(&refresh) {
+                        let persist_result = match external_guard.as_ref() {
+                            Some(guard) => guard.save_rotation(&refresh),
+                            None => on_rotate(&refresh),
+                        };
+                        if let Err(error) = persist_result {
                             state.unsaved = Some(refresh);
                             return Err(Error::Rotate(error));
                         }
@@ -1282,6 +1542,7 @@ impl PickleClient {
                             header: bearer_value(&refresh.login_session_jwt)?,
                         };
                         let header = access.header.clone();
+                        state.last_rejected = None;
                         state.access = Some(access);
                         return Ok(header);
                     }
@@ -1292,6 +1553,31 @@ impl PickleClient {
             }
         }
     }
+}
+
+/// Fetches `GET https://pickle.com/api/backend-endpoints` (or `url` when overridden) to inspect
+/// the active backend URL and `released_build` without sending account credentials.
+pub async fn resolve_backend_endpoints(url: Option<&str>) -> Result<BackendEndpoints> {
+    let target = url.unwrap_or(ENDPOINT_RESOLVER_URL);
+    let http = default_http_builder()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let response = http.get(target).send().await?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.bytes().await?;
+        let detail = serde_json::from_slice::<ApiErrorBody>(&body)
+            .ok()
+            .map(|b| b.detail);
+        return Err(Error::Api(Box::new(ApiError {
+            method: Method::GET,
+            path: target.to_owned(),
+            status,
+            detail,
+            body,
+        })));
+    }
+    parse_response(Method::GET, target, response).await
 }
 
 /// `401 {"detail": "token_expired"}`.

@@ -913,6 +913,16 @@ impl Shell {
                 },
                 LoginEvent::RequestCode(phone) => Command::RequestCode(phone.clone()),
                 LoginEvent::VerifyCode(code) => Command::VerifyCode(code.clone()),
+                LoginEvent::SignInApple {
+                    identity_token,
+                    nonce,
+                } => Command::SignInApple {
+                    identity_token: identity_token.clone(),
+                    nonce: nonce.clone(),
+                },
+                LoginEvent::SignInToken(login_session_token) => Command::SignInToken {
+                    login_session_token: login_session_token.clone(),
+                },
             };
             this.commands.send(command).ok();
         }));

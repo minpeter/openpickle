@@ -36,6 +36,13 @@ pub enum Command {
     CompleteKakao { redirect_or_code: String },
     /// Discard the pending verifier and cancel any in-flight Kakao exchange.
     CancelKakao,
+    /// Sign in using a native Apple identityToken JWT (+ optional nonce) via Stytch.
+    SignInApple {
+        identity_token: String,
+        nonce: Option<String>,
+    },
+    /// Sign in using an independent Pickle `login_session_token` (`ls_...`).
+    SignInToken { login_session_token: String },
     /// Send a message to the open conversation. The UI shows it already, under this id, which
     /// the server keeps for its copy. `offer` names the Explore offer the message asks for.
     Send {

@@ -19,8 +19,9 @@ use futures::{Stream, StreamExt, channel::mpsc::UnboundedSender as Updates};
 use openpickle_api::{
     ALL_SOCIAL_SCOPES, CardState, ClientOptions, Credentials, Error, ExploreSectionsScreen,
     HistoryItem, KakaoLoginOutcome, LoginSession, LoginSessionRefresh, PickleClient, PickleEvent,
-    Reaction, ReplyTo, SocialSnapshot,
+    Reaction, ReplyTo, SocialLoginOutcome, SocialSnapshot,
     events::{ChatEvent, RoomEvent},
+    stytch::{StytchConfig, inspect_apple_identity_token},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -329,6 +330,127 @@ async fn sign_in(
                 },
                 None => "Ask for a code first.".to_owned(),
             },
+            Command::SignInApple {
+                identity_token,
+                nonce,
+            } => {
+                pending_id = None;
+                kakao_verifier = None;
+                let token = identity_token.trim().to_owned();
+                let nonce = nonce
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let stytch_cfg = StytchConfig::from_env();
+                match inspect_apple_identity_token(&token) {
+                    Err(err) => format!("Invalid Apple identityToken: {err}"),
+                    Ok(info) if info.seconds_until_expiry <= 0 => {
+                        "This Apple identityToken is expired. Capture a fresh one and try again."
+                            .to_owned()
+                    }
+                    Ok(info)
+                        if !info
+                            .audiences
+                            .iter()
+                            .any(|a| a == &stytch_cfg.app_identifier) =>
+                    {
+                        format!(
+                            "This Apple identityToken was issued for a different app (expected `{}`).",
+                            stytch_cfg.app_identifier
+                        )
+                    }
+                    Ok(info) => {
+                        let device_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+                        let auth_client = PickleClient::new(ClientOptions {
+                            device_id: Some(device_id.clone()),
+                            ..Default::default()
+                        });
+                        match auth_client {
+                            Err(err) => format!("Could not set up connection to Pickle: {err}"),
+                            Ok(auth_client) => {
+                                match auth_client
+                                    .authenticate_stytch_apple_id_token(
+                                        &stytch_cfg,
+                                        &token,
+                                        nonce.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    Err(err) => {
+                                        let hint = if info.has_nonce && nonce.is_none() {
+                                            " (this token carries a nonce claim — paste its matching raw nonce too)"
+                                        } else {
+                                            ""
+                                        };
+                                        format!("Apple sign-in via Stytch failed: {err}{hint}")
+                                    }
+                                    Ok(session_jwt) => match auth_client
+                                        .login_with_stytch_session(&session_jwt)
+                                        .await
+                                    {
+                                        Ok(SocialLoginOutcome::Issued(issued)) => {
+                                            let session = Session {
+                                                login_session_token: issued.login_session_token,
+                                                device_id,
+                                            };
+                                            match store.start_session(&session) {
+                                                Ok(()) => {
+                                                    return Ok((session, issued.login_session_jwt));
+                                                }
+                                                Err(error) => format!(
+                                                    "Could not finish signing in on this computer: {error}"
+                                                ),
+                                            }
+                                        }
+                                        Ok(SocialLoginOutcome::PhoneVerificationRequired {
+                                            ..
+                                        }) => {
+                                            "Apple sign-in requires phone verification on Pickle iOS first."
+                                                .to_owned()
+                                        }
+                                        Err(err) => explain(&err),
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Command::SignInToken {
+                login_session_token,
+            } => {
+                pending_id = None;
+                kakao_verifier = None;
+                let token = login_session_token.trim().to_owned();
+                if token.is_empty() {
+                    "Enter a Pickle login session token (ls_...).".to_owned()
+                } else {
+                    let device_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+                    let auth_client = PickleClient::new(ClientOptions {
+                        device_id: Some(device_id.clone()),
+                        ..Default::default()
+                    });
+                    match auth_client {
+                        Err(err) => format!("Could not set up connection to Pickle: {err}"),
+                        Ok(auth_client) => match auth_client.refresh_login_session(&token).await {
+                            Ok(refreshed) => {
+                                let session = Session {
+                                    login_session_token: refreshed.login_session_token,
+                                    device_id,
+                                };
+                                match store.start_session(&session) {
+                                    Ok(()) => return Ok((session, refreshed.login_session_jwt)),
+                                    Err(error) => format!(
+                                        "Could not finish signing in on this computer: {error}"
+                                    ),
+                                }
+                            }
+                            Err(err) => explain(&err),
+                        },
+                    }
+                }
+            }
             Command::Quit => break,
             Command::Send { .. }
             | Command::Search { .. }
@@ -360,6 +482,13 @@ async fn sign_in(
 /// What to tell the user when a sign-in call or a search fails.
 fn explain(error: &Error) -> String {
     match error.api() {
+        Some(api) if api.is_phone_taken() => {
+            "This phone number is linked to an existing social login. Sign in with Kakao, Apple token, or Session token instead."
+                .to_owned()
+        }
+        Some(api) if api.is_account_suspended() => {
+            "This Pickle account is suspended. Contact Pickle support for help.".to_owned()
+        }
         Some(api) => match &api.detail {
             Some(detail) => format!("Pickle answered: {detail}"),
             None => format!("Pickle answered with status {}", api.status),
@@ -385,7 +514,7 @@ fn not_sent(error: &Error) -> String {
 fn session_is_gone(error: &Error) -> bool {
     error
         .api()
-        .is_some_and(|api| api.status == 401 && api.detail.as_deref() == Some("session_not_found"))
+        .is_some_and(openpickle_api::ApiError::is_session_not_found)
 }
 
 /// One line of a room's history log.
@@ -1208,7 +1337,15 @@ async fn conversation_loop(
                     live.active = active;
                     live.mark_read().await;
                 }
-                Some(Command::RequestCode(_) | Command::VerifyCode(_) | Command::StartKakao(_) | Command::CompleteKakao { .. } | Command::CancelKakao) => {}
+                Some(
+                    Command::RequestCode(_)
+                    | Command::VerifyCode(_)
+                    | Command::StartKakao(_)
+                    | Command::CompleteKakao { .. }
+                    | Command::CancelKakao
+                    | Command::SignInApple { .. }
+                    | Command::SignInToken { .. },
+                ) => {}
             },
             page = next_archive_page(&mut live.archive.request), if live.archive.request.is_some() => {
                 if let Err(error) = live.finish_archive_page(page)

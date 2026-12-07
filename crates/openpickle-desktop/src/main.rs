@@ -7,19 +7,35 @@ use futures::StreamExt;
 use gpui::{App, AppContext, Application, KeyBinding, Menu, MenuItem, actions};
 use openpickle_desktop::{app::Shell, assets::Assets, backend, kakao_callback, ui};
 
+mod apple_login;
 mod kakao_login;
 
 actions!(openpickle, [Quit]);
 
 fn main() {
-    let first_arg = std::env::args().nth(1);
-    if first_arg.as_deref() == Some("--kakao-login") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first_arg = args.first().map(String::as_str);
+    if first_arg == Some("--kakao-login") {
         std::process::exit(kakao_login::run());
+    }
+    if first_arg == Some("--apple-login") {
+        if let Err(error) = apple_login::run_apple(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first_arg == Some("--token-login") {
+        if let Err(error) = apple_login::run_token(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
     }
     // Windows starts a new process for each Kakao callback link. The pending sign-in lives in
     // the instance already running, so a link is useful only there.
     #[cfg(windows)]
-    if let Some(link) = first_arg.as_deref().and_then(kakao_callback::callback) {
+    if let Some(link) = first_arg.and_then(kakao_callback::callback) {
         match kakao_callback::forward(&link) {
             Ok(()) => return,
             Err(kakao_callback::ForwardError::NoInstance) => {}
@@ -30,13 +46,13 @@ fn main() {
         }
     }
     #[cfg(target_os = "linux")]
-    if first_arg.as_deref() == Some("--reload-theme") {
+    if first_arg == Some("--reload-theme") {
         // Silent no-op when OpenPickle is not currently running (safe for Omarchy theme-set hooks).
         let _ = openpickle_desktop::kakao_linux::notify_theme_reload();
         return;
     }
     #[cfg(target_os = "linux")]
-    if let Some(arg) = first_arg.as_deref()
+    if let Some(arg) = first_arg
         && openpickle_desktop::kakao_linux::is_kakao_callback(arg)
     {
         if let Err(error) = openpickle_desktop::kakao_linux::forward_callback(arg) {

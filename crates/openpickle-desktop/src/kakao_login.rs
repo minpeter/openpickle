@@ -25,7 +25,7 @@ pub fn run() -> i32 {
 /// PowerShell it would print the URL nowhere and read an empty line. Opens one unless a
 /// console or redirected input is already there.
 #[cfg(windows)]
-fn open_console() -> bool {
+pub(crate) fn open_console() -> bool {
     use windows_sys::Win32::{
         Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
         System::Console::{AllocConsole, GetConsoleWindow, GetStdHandle, STD_INPUT_HANDLE},

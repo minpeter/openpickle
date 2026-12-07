@@ -3879,6 +3879,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "openpickle-acp"
+version = "1.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "dirs 6.0.0",
+ "futures-util",
+ "openpickle-api",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "openpickle-api"
 version = "1.1.0"
 dependencies = [

@@ -92,7 +92,9 @@ impl KakaoConfig {
             return Err(KakaoError::InvalidRedirect);
         }
         url.set_query(None);
-        if url.as_str() != self.redirect_uri {
+        if url.as_str() != self.redirect_uri
+            && url.as_str().strip_suffix('/') != Some(self.redirect_uri.as_str())
+        {
             return Err(KakaoError::InvalidRedirect);
         }
         if pairs.iter().any(|(k, _)| k == "error") {
@@ -195,7 +197,19 @@ mod tests {
                 .unwrap(),
             "a+b"
         );
-        for input in ["", "https://example.com?code=x", "a b", "?code=x"] {
+        assert_eq!(
+            config
+                .parse_code(&format!("{KAKAO_REDIRECT_URI}/?code=a%2Bb"))
+                .unwrap(),
+            "a+b"
+        );
+        for input in [
+            "",
+            "https://example.com?code=x",
+            "a b",
+            "?code=x",
+            &format!("{KAKAO_REDIRECT_URI}//?code=x"),
+        ] {
             assert!(config.parse_code(input).is_err());
         }
         assert!(matches!(

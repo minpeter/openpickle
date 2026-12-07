@@ -294,16 +294,19 @@ pub struct LoginSessionIssued {
     pub login_session_token: String,
 }
 
-/// The result of exchanging a Kakao ID token with Pickle.
+/// The result of exchanging a Kakao ID token or Stytch session JWT with Pickle.
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum KakaoLoginOutcome {
-    /// Pickle accepted the Kakao identity and requires a phone verification step.
+    /// Pickle accepted the social identity and requires a phone verification step.
     PhoneVerificationRequired { identity_ticket: String },
     /// Pickle issued a session with the same token fields as phone sign-in.
     #[serde(untagged, deserialize_with = "deserialize_kakao_session")]
     Issued(LoginSessionIssued),
 }
+
+/// Alias for social login outcomes (`kakao`, `line`, `stytch_session`).
+pub type SocialLoginOutcome = KakaoLoginOutcome;
 
 fn deserialize_kakao_session<'de, D>(deserializer: D) -> Result<LoginSessionIssued, D::Error>
 where
@@ -466,6 +469,58 @@ pub struct AgentRequest {
     pub recommended: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiple: Option<bool>,
+}
+
+/// Body of `POST /api/chat/requests/{request_id}/answer`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatRequestAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub in_call: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Value>,
+}
+
+impl ChatRequestAnswer {
+    /// Selects a choice option on a `choice` request card.
+    pub fn option(option_id: impl Into<String>) -> Self {
+        Self {
+            action: Some("select".into()),
+            in_call: false,
+            option_id: Some(option_id.into()),
+            item: None,
+        }
+    }
+
+    /// Sends an explicit action (such as `approve`, `confirm`, `decline`, or `cancel`).
+    pub fn action(action: impl Into<String>) -> Self {
+        Self {
+            action: Some(action.into()),
+            in_call: false,
+            option_id: None,
+            item: None,
+        }
+    }
+}
+
+/// Response from `GET https://pickle.com/api/backend-endpoints`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BackendEndpoints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_api: Option<String>,
+    #[serde(flatten)]
+    pub rest: JsonObject,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -952,3 +952,561 @@ fn kakao_phone_verification_requires_an_identity_ticket() {
     let response = r#"{"status":"phone_verification_required","user_id":"fixture-user","login_session_token":"fixture-session","login_session_jwt":"fixture-jwt","expires_at":"2030-01-01T00:00:00Z"}"#;
     assert!(serde_json::from_str::<KakaoLoginOutcome>(response).is_err());
 }
+
+#[tokio::test]
+async fn answer_chat_request_and_live_view_hit_expected_paths() {
+    let server =
+        MockServer::start(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/chat/requests/req-42/answer") => {
+                    Reply::json(200, r#"{"status":"ok"}"#)
+                }
+                ("GET", "/api/chat/requests/req-42/live-view") => {
+                    Reply::json(200, r#"{"url":"https://live.example/req-42"}"#)
+                }
+                _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+            },
+        )
+        .await;
+    let pickle = client(&server, Credentials::AccessToken("synthetic-token".into()));
+
+    let answered = pickle
+        .answer_chat_request(
+            "req-42",
+            &openpickle_api::ChatRequestAnswer::option("opt_1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answered["status"], "ok");
+
+    let live = pickle.get_chat_request_live_view("req-42").await.unwrap();
+    assert_eq!(live["url"], "https://live.example/req-42");
+
+    let requests = server.take();
+    assert_eq!(requests.len(), 2);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "action": "select",
+            "in_call": false,
+            "option_id": "opt_1",
+        })
+    );
+}
+
+#[tokio::test]
+async fn resolve_backend_endpoints_parses_released_build_and_api_url() {
+    let server = MockServer::start(|request| {
+        assert_eq!(request.path, "/api/backend-endpoints");
+        assert_eq!(request.header("authorization"), None);
+        Reply::json(
+            200,
+            r#"{"ttl_s":300,"released_build":"202612041000","character_api":"https://character-api-prod.picklemem.com"}"#,
+        )
+    })
+    .await;
+    let url = format!("{}/api/backend-endpoints", server.url());
+    let endpoints = openpickle_api::resolve_backend_endpoints(Some(&url))
+        .await
+        .unwrap();
+    assert_eq!(endpoints.ttl_s, Some(300));
+    assert_eq!(endpoints.released_build.as_deref(), Some("202612041000"));
+    assert_eq!(
+        endpoints.character_api.as_deref(),
+        Some("https://character-api-prod.picklemem.com")
+    );
+}
+
+#[test]
+fn api_error_classifiers_identify_suspension_kakao_collision_and_cdn_block() {
+    let suspended = openpickle_api::ApiError {
+        method: Method::GET,
+        path: "/api/sync".into(),
+        status: 403,
+        detail: Some("account_suspended".into()),
+        body: br#"{"detail":"account_suspended"}"#.as_slice().into(),
+    };
+    assert!(suspended.is_account_suspended());
+    assert!(!suspended.is_cdn_forbidden());
+
+    let kakao_taken = openpickle_api::ApiError {
+        method: Method::POST,
+        path: "/api/login-sessions/phone-code".into(),
+        status: 409,
+        detail: Some("phone_taken".into()),
+        body: br#"{"detail":"phone_taken","method":"kakao"}"#.as_slice().into(),
+    };
+    assert!(kakao_taken.is_phone_taken_kakao());
+
+    let cdn_block = openpickle_api::ApiError {
+        method: Method::GET,
+        path: "/api/sync".into(),
+        status: 403,
+        detail: None,
+        body: b"<!DOCTYPE html><html><title>ERROR: CloudFront</title></html>"
+            .as_slice()
+            .into(),
+    };
+    assert!(cdn_block.is_cdn_forbidden());
+    assert!(!cdn_block.is_account_suspended());
+}
+
+#[test]
+fn client_profile_from_lookup_overrides_build_and_user_agent() {
+    let profile = openpickle_api::ClientProfile::from_lookup(|key| match key {
+        "PICKLE_APP_VERSION" => Some("1.2.0".into()),
+        "PICKLE_APP_BUILD" => Some("202612050001".into()),
+        "PICKLE_STOREFRONT" => Some("".into()),
+        _ => None,
+    });
+    assert_eq!(profile.app_version, "1.2.0");
+    assert_eq!(profile.app_build, "202612050001");
+    assert!(profile.user_agent.starts_with("Pickle/202612050001 "));
+    assert_eq!(profile.storefront_country, None);
+}
+
+#[tokio::test]
+async fn stytch_oauth_exchange_and_stytch_session_issue_pickle_session() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/sdk/v1/oauth/authenticate" => Reply::json(
+            200,
+            r#"{"status_code":200,"data":{"session_jwt":"stytch-jwt-fixture","session_token":"stytch-tok"}}"#,
+        ),
+        "/api/login-sessions" => Reply::json(
+            200,
+            r#"{"status":"issued","user_id":"user-apple-1","login_session_token":"ls_apple_1","login_session_jwt":"pickle-jwt-1","expires_at":"2030-01-01T00:00:00Z"}"#,
+        ),
+        _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let stytch = openpickle_api::stytch::StytchConfig {
+        authenticate_url: format!("{}/sdk/v1/oauth/authenticate", server.url()),
+        ..Default::default()
+    };
+    let pickle = client(&server, Credentials::default());
+    let auth = pickle
+        .request_stytch_authorize_url(&stytch, openpickle_api::stytch::StytchOAuthProvider::Apple)
+        .unwrap();
+    let session_jwt = pickle
+        .exchange_stytch_token(&stytch, "oauth-callback-token", &auth.verifier)
+        .await
+        .unwrap();
+    assert_eq!(session_jwt, "stytch-jwt-fixture");
+
+    let outcome = pickle
+        .login_with_stytch_session(&session_jwt)
+        .await
+        .unwrap();
+    let openpickle_api::SocialLoginOutcome::Issued(issued) = outcome else {
+        panic!("expected issued Pickle session from stytch_session");
+    };
+    assert_eq!(issued.user_id, "user-apple-1");
+    assert_eq!(issued.login_session_token, "ls_apple_1");
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].path, "/sdk/v1/oauth/authenticate");
+    assert!(
+        calls[0]
+            .header("authorization")
+            .unwrap()
+            .starts_with("Basic ")
+    );
+    assert!(calls[0].header("x-sdk-client").is_some());
+    let auth_body: serde_json::Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(auth_body["token"], "oauth-callback-token");
+    assert_eq!(auth_body["code_verifier"], auth.verifier);
+
+    assert_eq!(calls[1].path, "/api/login-sessions");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&calls[1].body).unwrap(),
+        serde_json::json!({"kind":"stytch_session","session_jwt":"stytch-jwt-fixture"})
+    );
+}
+
+#[tokio::test]
+async fn stytch_passkey_flow_issues_pickle_session() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/sdk/v1/webauthn/authenticate/start/primary" => Reply::json(
+            200,
+            r#"{"status_code":200,"data":{"public_key_credential_request_options":"{\"allowCredentials\":[],\"challenge\":\"pk-chal-1\",\"rpId\":\"pickle.com\",\"timeout\":300000,\"userVerification\":\"discouraged\"}","user_id":""}}"#,
+        ),
+        "/sdk/v1/webauthn/authenticate" => Reply::json(
+            200,
+            r#"{"status_code":200,"data":{"session_jwt":"stytch-passkey-jwt","session_token":"stytch-pk-tok"}}"#,
+        ),
+        "/api/login-sessions" => Reply::json(
+            200,
+            r#"{"status":"issued","user_id":"user-apple-passkey","login_session_token":"ls_pk_1","login_session_jwt":"pickle-jwt-pk","expires_at":"2030-01-01T00:00:00Z"}"#,
+        ),
+        _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let stytch = openpickle_api::stytch::StytchConfig {
+        webauthn_start_url: format!(
+            "{}/sdk/v1/webauthn/authenticate/start/primary",
+            server.url()
+        ),
+        webauthn_authenticate_url: format!("{}/sdk/v1/webauthn/authenticate", server.url()),
+        ..Default::default()
+    };
+    let pickle = client(&server, Credentials::default());
+
+    let challenge = pickle.start_stytch_passkey(&stytch).await.unwrap();
+    assert_eq!(challenge.domain, "pickle.com");
+    assert_eq!(challenge.origin, "https://pickle.com");
+    assert!(challenge.request_options_json.contains("pk-chal-1"));
+
+    let cred = r#"{"id":"cred-1","rawId":"cred-1","type":"public-key","response":{"clientDataJSON":"e30","authenticatorData":"AA","signature":"BB","userHandle":"CC"}}"#;
+    let session_jwt = pickle
+        .authenticate_stytch_passkey(&stytch, cred)
+        .await
+        .unwrap();
+    assert_eq!(session_jwt, "stytch-passkey-jwt");
+
+    let outcome = pickle
+        .login_with_stytch_session(&session_jwt)
+        .await
+        .unwrap();
+    let openpickle_api::SocialLoginOutcome::Issued(issued) = outcome else {
+        panic!("expected issued Pickle session from passkey stytch_session");
+    };
+    assert_eq!(issued.user_id, "user-apple-passkey");
+    assert_eq!(issued.login_session_token, "ls_pk_1");
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].path, "/sdk/v1/webauthn/authenticate/start/primary");
+    assert_eq!(calls[1].path, "/sdk/v1/webauthn/authenticate");
+    assert_eq!(calls[2].path, "/api/login-sessions");
+}
+
+#[tokio::test]
+async fn apple_id_token_flow_issues_pickle_session() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/sdk/v1/oauth/apple/id_token/authenticate" => Reply::json(
+            200,
+            r#"{"status_code":200,"data":{"session_jwt":"stytch-apple-jwt","session_token":"stytch-apple-tok"}}"#,
+        ),
+        "/api/login-sessions" => Reply::json(
+            200,
+            r#"{"status":"issued","user_id":"user-apple","login_session_token":"ls_apple_1","login_session_jwt":"pickle-jwt-apple","expires_at":"2030-01-01T00:00:00Z"}"#,
+        ),
+        _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let stytch = openpickle_api::stytch::StytchConfig {
+        apple_id_token_authenticate_url: format!(
+            "{}/sdk/v1/oauth/apple/id_token/authenticate",
+            server.url()
+        ),
+        ..Default::default()
+    };
+    let pickle = client(&server, Credentials::default());
+
+    let session_jwt = pickle
+        .authenticate_stytch_apple_id_token(
+            &stytch,
+            "header.payload.signature",
+            Some("raw-nonce-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session_jwt, "stytch-apple-jwt");
+
+    let outcome = pickle
+        .login_with_stytch_session(&session_jwt)
+        .await
+        .unwrap();
+    let openpickle_api::SocialLoginOutcome::Issued(issued) = outcome else {
+        panic!("expected an issued Pickle session from the Apple id_token flow");
+    };
+    assert_eq!(issued.user_id, "user-apple");
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].path, "/sdk/v1/oauth/apple/id_token/authenticate");
+    assert!(calls[0].header("authorization").is_some());
+    let body: serde_json::Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(body["id_token"], "header.payload.signature");
+    assert_eq!(body["nonce"], "raw-nonce-1");
+    assert_eq!(body["session_duration_minutes"], 60);
+    let body: serde_json::Value = serde_json::from_slice(&calls[1].body).unwrap();
+    assert_eq!(body["kind"], "stytch_session");
+    assert_eq!(body["session_jwt"], "stytch-apple-jwt");
+}
+
+// ---- Pickle's own Passkey sign-in ----
+//
+// Pickle adds passkeys to its own backend, not to Stytch, so these endpoints are the contract
+// above. Only a local mock server talks to them: the real backend refuses automated clients.
+
+const PASSKEY_OPTIONS: &str = r#"{"challenge":"pickle-chal-1","rpId":"pickle.com","allowCredentials":[],"timeout":300000,"userVerification":"discouraged"}"#;
+
+#[tokio::test]
+async fn passkey_flow_issues_pickle_session() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/api/login-sessions/passkey-options" => Reply::json(
+            200,
+            format!(
+                r#"{{"options":{}}}"#,
+                serde_json::to_string(PASSKEY_OPTIONS).unwrap()
+            ),
+        ),
+        "/api/login-sessions" => Reply::json(
+            200,
+            r#"{"status":"issued","user_id":"user-passkey","login_session_token":"ls_pk_pickle_1","login_session_jwt":"pickle-jwt-pk","expires_at":"2030-01-01T00:00:00Z"}"#,
+        ),
+        _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let pickle = client(&server, Credentials::default());
+
+    let challenge = pickle.start_passkey_auth().await.unwrap();
+    assert_eq!(challenge.domain, "pickle.com");
+    assert_eq!(challenge.origin, "https://pickle.com");
+    assert_eq!(challenge.challenge_id, None);
+    assert!(challenge.request_options_json.contains("pickle-chal-1"));
+
+    let cred = r#"{"id":"cred-1","rawId":"cred-1","type":"public-key","response":{"clientDataJSON":"e30","authenticatorData":"AA","signature":"BB","userHandle":"CC"}}"#;
+    let outcome = pickle
+        .login_with_passkey(cred, challenge.challenge_id.as_deref())
+        .await
+        .unwrap();
+    let openpickle_api::SocialLoginOutcome::Issued(issued) = outcome else {
+        panic!("expected an issued session from a Passkey sign-in");
+    };
+    assert_eq!(issued.user_id, "user-passkey");
+    assert_eq!(issued.login_session_token, "ls_pk_pickle_1");
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].path, "/api/login-sessions/passkey-options");
+    // The app identity headers, exactly as `sign_in_options()` sets them; nothing added.
+    assert_eq!(calls[0].header("x-pickle-sign-in-flow"), Some("2"));
+    assert_eq!(calls[0].header("x-pickle-onboarding-flow"), Some("4"));
+    assert_eq!(calls[0].header("x-client-platform"), Some("ios"));
+    assert!(calls[0].header("authorization").is_none());
+    // The live endpoint requires a JSON body; `{}` is what it accepts.
+    assert_eq!(calls[0].header("content-type"), Some("application/json"));
+    assert_eq!(calls[0].body, b"{}");
+
+    assert_eq!(calls[1].path, "/api/login-sessions");
+    assert_eq!(calls[1].header("x-pickle-sign-in-flow"), Some("2"));
+    let body: serde_json::Value = serde_json::from_slice(&calls[1].body).unwrap();
+    assert_eq!(body["kind"], "passkey");
+    assert!(body.get("challenge_id").is_none());
+    // Live-measured: the assertion goes under `assertion`; `credential` is refused with
+    // 400 invalid_input at the schema gate.
+    assert!(body.get("credential").is_none());
+    assert_eq!(body["assertion"]["id"], "cred-1");
+}
+
+#[tokio::test]
+async fn passkey_login_can_still_hit_the_phone_verification_wall() {
+    let server = MockServer::start(|_| {
+        Reply::json(
+            200,
+            r#"{"status":"phone_verification_required","identity_ticket":"fixture-ticket"}"#,
+        )
+    })
+    .await;
+    let pickle = client(&server, Credentials::default());
+
+    let cred = r#"{"id":"cred-1","rawId":"cred-1","type":"public-key","response":{"authenticatorData":"AA","signature":"BB"}}"#;
+    let outcome = pickle.login_with_passkey(cred, None).await.unwrap();
+
+    // A phone wall is a normal branch of the same outcome, not an error.
+    let openpickle_api::SocialLoginOutcome::PhoneVerificationRequired { identity_ticket } = outcome
+    else {
+        panic!("expected phone verification from a Passkey sign-in");
+    };
+    assert_eq!(identity_ticket, "fixture-ticket");
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(body["kind"], "passkey");
+    assert!(body.get("challenge_id").is_none());
+}
+
+#[tokio::test]
+async fn passkey_options_for_another_relying_party_are_refused_before_signing() {
+    let foreign = PASSKEY_OPTIONS.replace("pickle.com", "evil.example");
+    let server = MockServer::start(move |_| {
+        Reply::json(
+            200,
+            format!(
+                r#"{{"public_key_credential_request_options":{}}}"#,
+                serde_json::to_string(&foreign).unwrap()
+            ),
+        )
+    })
+    .await;
+    let pickle = client(&server, Credentials::default());
+
+    let error = pickle.start_passkey_auth().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Passkey(openpickle_api::passkey::PasskeyError::WrongRelyingParty { .. })
+        ),
+        "expected a relying-party refusal, got {error}"
+    );
+    assert_eq!(server.take().len(), 1);
+}
+
+#[tokio::test]
+async fn a_credential_that_is_not_one_never_reaches_the_server() {
+    let server = MockServer::start(|_| Reply::json(500, "{}")).await;
+    let pickle = client(&server, Credentials::default());
+
+    for bad in ["", "not json", r#"{"id":"cred-1"}"#] {
+        // `SocialLoginOutcome` has no `Debug`; match instead of `unwrap_err`.
+        let error = match pickle.login_with_passkey(bad, None).await {
+            Ok(_) => panic!("expected {bad:?} to be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Passkey(openpickle_api::passkey::PasskeyError::InvalidCredential)
+            ),
+            "expected a credential refusal, got {error}"
+        );
+    }
+    assert!(server.take().is_empty());
+}
+
+#[tokio::test]
+async fn passkey_options_answered_with_a_refusal_are_not_retried() {
+    let server = MockServer::start(|_| {
+        Reply::json(
+            403,
+            r#"{"detail":"NOTICE TO AUTOMATED AGENTS AND THEIR OPERATORS"}"#,
+        )
+    })
+    .await;
+    let pickle = client(&server, Credentials::default());
+
+    let error = pickle.start_passkey_auth().await.unwrap_err();
+    let api = error.api().unwrap();
+    assert_eq!(api.status, 403);
+    // One request: a refusal is a refusal, never something to retry.
+    assert_eq!(server.take().len(), 1);
+}
+
+struct FakeExternalStore {
+    snapshot: Mutex<openpickle_api::SessionSnapshot>,
+}
+
+struct FakeExternalGuard {
+    store: Arc<FakeExternalStore>,
+}
+
+impl openpickle_api::SessionLockGuard for FakeExternalGuard {
+    fn reload(&self) -> std::io::Result<Option<openpickle_api::SessionSnapshot>> {
+        Ok(Some(self.store.snapshot.lock().unwrap().clone()))
+    }
+
+    fn save_rotation(&self, refresh: &openpickle_api::LoginSessionRefresh) -> std::io::Result<()> {
+        let mut snap = self.store.snapshot.lock().unwrap();
+        snap.refresh_token = refresh.login_session_token.clone();
+        snap.access_token = Some(refresh.login_session_jwt.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn external_locker_adopts_peer_rotated_jwt_without_calling_refresh() {
+    let peer_jwt = jwt(3600);
+    let expected_auth = format!("Bearer {peer_jwt}");
+    let server = MockServer::start(move |request| match request.path.as_str() {
+        "/api/sync" => {
+            if request.header("authorization") == Some(expected_auth.as_str()) {
+                Reply::json(200, SYNC)
+            } else {
+                Reply::json(401, r#"{"detail":"token_expired"}"#)
+            }
+        }
+        "/api/login-sessions/refresh" => Reply::json(500, r#"{"detail":"should_not_refresh"}"#),
+        _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let store = Arc::new(FakeExternalStore {
+        snapshot: Mutex::new(openpickle_api::SessionSnapshot {
+            refresh_token: "ls_peer_rotated".into(),
+            access_token: Some(peer_jwt),
+        }),
+    });
+    let locker_store = store.clone();
+    let session = LoginSession::new("ls_old_local", |_| Ok(())).with_external_locker(move || {
+        Ok(Box::new(FakeExternalGuard {
+            store: locker_store.clone(),
+        }))
+    });
+    let pickle = client(&server, Credentials::LoginSession(session));
+
+    pickle.sync().await.unwrap();
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].path, "/api/sync");
+}
+
+#[tokio::test]
+async fn external_locker_skips_rejected_jwt_and_rotates_under_lock() {
+    let rejected_jwt = jwt(3600);
+    let fresh_jwt = jwt(7200);
+    let expected_auth = format!("Bearer {fresh_jwt}");
+    let refresh_reply = format!(
+        r#"{{"login_session_token":"ls_rotated_2","login_session_jwt":"{fresh_jwt}","expires_at":"2030-01-01T00:00:00Z"}}"#
+    );
+    let server = MockServer::start(move |request| match request.path.as_str() {
+        "/api/sync" => {
+            if request.header("authorization") == Some(expected_auth.as_str()) {
+                Reply::json(200, SYNC)
+            } else {
+                Reply::json(401, r#"{"detail":"token_expired"}"#)
+            }
+        }
+        "/api/login-sessions/refresh" => Reply::json(200, refresh_reply.as_str()),
+        _ => Reply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let store = Arc::new(FakeExternalStore {
+        snapshot: Mutex::new(openpickle_api::SessionSnapshot {
+            refresh_token: "ls_initial_1".into(),
+            access_token: Some(rejected_jwt.clone()),
+        }),
+    });
+    let locker_store = store.clone();
+    let session = LoginSession::new("ls_initial_1", |_| Ok(()))
+        .with_access_token(rejected_jwt)
+        .with_external_locker(move || {
+            Ok(Box::new(FakeExternalGuard {
+                store: locker_store.clone(),
+            }))
+        });
+    let pickle = client(&server, Credentials::LoginSession(session));
+
+    pickle.sync().await.unwrap();
+
+    let snap = store.snapshot.lock().unwrap().clone();
+    assert_eq!(snap.refresh_token, "ls_rotated_2");
+    assert_eq!(snap.access_token.as_deref(), Some(fresh_jwt.as_str()));
+
+    let calls = server.take();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].path, "/api/sync");
+    assert_eq!(calls[1].path, "/api/login-sessions/refresh");
+    assert_eq!(calls[2].path, "/api/sync");
+}

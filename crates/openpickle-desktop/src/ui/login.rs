@@ -1,11 +1,9 @@
-//! Sign-in with SMS or browser-based Kakao OAuth.
+//! Sign-in with SMS, browser-based Kakao OAuth, Apple identityToken, or session token.
 
 use gpui::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString,
     Stateful, Subscription, Window, div, prelude::*, px,
 };
-
-use openpickle_api::kakao::KakaoConfig;
 
 use crate::{
     theme,
@@ -15,17 +13,25 @@ use crate::{
 pub enum LoginEvent {
     StartKakao(u64),
     CancelKakao,
-    /// The user pasted the address the browser was sent to, or its code, because the browser
-    /// did not come back by itself.
+    /// Manual redirect URL or authorization code pasted when the OS scheme handler did not return.
     CompleteKakao(String),
     /// The user asked for a code to be texted to this number (E.164).
     RequestCode(String),
     /// The user typed the code they received.
     VerifyCode(String),
+    /// Sign in with a captured native Apple identityToken JWT (+ optional nonce).
+    SignInApple {
+        identity_token: String,
+        nonce: Option<String>,
+    },
+    /// Sign in with an independent Pickle `login_session_token` (`ls_...`).
+    SignInToken(String),
 }
 
 enum Step {
     Kakao,
+    Apple,
+    Token,
     Phone {
         verification_required: bool,
     },
@@ -37,8 +43,12 @@ pub struct LoginView {
     step: Step,
     phone: Entity<TextInput>,
     code: Entity<TextInput>,
-    redirect: Entity<TextInput>,
+    kakao_code: Entity<TextInput>,
+    apple_token: Entity<TextInput>,
+    apple_nonce: Entity<TextInput>,
+    session_token: Entity<TextInput>,
     busy: bool,
+    kakao_submitting: bool,
     kakao_attempt: u64,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -50,7 +60,10 @@ impl LoginView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let phone = cx.new(|cx| TextInput::new("010-1234-5678", cx));
         let code = cx.new(|cx| TextInput::new("6-digit code", cx));
-        let redirect = cx.new(|cx| TextInput::new("Or paste the kakao… address", cx));
+        let kakao_code = cx.new(|cx| TextInput::new("Paste redirect URL or code", cx));
+        let apple_token = cx.new(|cx| TextInput::new("Apple identityToken (eyJ...)", cx));
+        let apple_nonce = cx.new(|cx| TextInput::new("Nonce (optional)", cx));
+        let session_token = cx.new(|cx| TextInput::new("Login session token (ls_...)", cx));
         let on_input = |this: &mut Self,
                         _: Entity<TextInput>,
                         event: &InputEvent,
@@ -62,10 +75,24 @@ impl LoginView {
             }
             InputEvent::Selected => {}
         };
+        let on_kakao_input = |this: &mut Self,
+                              _: Entity<TextInput>,
+                              event: &InputEvent,
+                              cx: &mut Context<Self>| match event {
+            InputEvent::Submitted(_) => this.submit_kakao_code(cx),
+            InputEvent::Changed => {
+                this.error = None;
+                cx.notify();
+            }
+            InputEvent::Selected => {}
+        };
         let subscriptions = vec![
             cx.subscribe(&phone, on_input),
             cx.subscribe(&code, on_input),
-            cx.subscribe(&redirect, on_input),
+            cx.subscribe(&kakao_code, on_kakao_input),
+            cx.subscribe(&apple_token, on_input),
+            cx.subscribe(&apple_nonce, on_input),
+            cx.subscribe(&session_token, on_input),
         ];
         Self {
             step: Step::Phone {
@@ -73,8 +100,12 @@ impl LoginView {
             },
             phone,
             code,
-            redirect,
+            kakao_code,
+            apple_token,
+            apple_nonce,
+            session_token,
             busy: false,
+            kakao_submitting: false,
             kakao_attempt: 0,
             error: None,
             _subscriptions: subscriptions,
@@ -101,6 +132,7 @@ impl LoginView {
             };
         }
         self.busy = false;
+        self.kakao_submitting = false;
         self.error = Some(message.into());
         cx.notify();
     }
@@ -110,6 +142,7 @@ impl LoginView {
             verification_required: false,
         };
         self.busy = false;
+        self.kakao_submitting = false;
         self.error = None;
         cx.notify();
     }
@@ -127,6 +160,7 @@ impl LoginView {
             verification_required: true,
         };
         self.busy = false;
+        self.kakao_submitting = false;
         self.error = None;
         window.focus(&self.phone.focus_handle(cx), cx);
         cx.notify();
@@ -142,10 +176,53 @@ impl LoginView {
         }
         self.kakao_attempt += 1;
         self.step = Step::Kakao;
+        self.busy = true;
+        self.kakao_submitting = false;
+        self.kakao_code
+            .update(cx, |input, cx| input.set_text("", cx));
         self.error = None;
-        self.redirect
-            .update(cx, |redirect, cx| redirect.set_text("", cx));
         cx.emit(LoginEvent::StartKakao(self.kakao_attempt));
+        cx.notify();
+    }
+
+    fn submit_kakao_code(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.step, Step::Kakao) || self.kakao_submitting {
+            return;
+        }
+        let pasted = self.kakao_code.read(cx).text().trim().to_owned();
+        if pasted.is_empty() {
+            self.error = Some("Paste the Kakao redirect URL or authorization code.".into());
+            cx.notify();
+            return;
+        }
+        if let Err(err) = openpickle_api::kakao::KakaoConfig::default().parse_code(&pasted) {
+            self.error = Some(err.to_string().into());
+            cx.notify();
+            return;
+        }
+        self.kakao_submitting = true;
+        self.error = None;
+        cx.emit(LoginEvent::CompleteKakao(pasted));
+        cx.notify();
+    }
+
+    fn start_apple(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.step, Step::Phone { .. }) {
+            return;
+        }
+        self.step = Step::Apple;
+        self.error = None;
+        window.focus(&self.apple_token.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn start_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.step, Step::Phone { .. }) {
+            return;
+        }
+        self.step = Step::Token;
+        self.error = None;
+        window.focus(&self.session_token.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -154,14 +231,29 @@ impl LoginView {
             return;
         }
         match &self.step {
-            Step::Kakao => {
-                let pasted = self.redirect.read(cx).text().trim().to_owned();
-                if KakaoConfig::default().parse_code(&pasted).is_ok() {
+            Step::Kakao => return,
+            Step::Apple => {
+                let token = self.apple_token.read(cx).text().trim().to_owned();
+                let nonce = self.apple_nonce.read(cx).text().trim().to_owned();
+                if token.split('.').count() != 3 {
+                    self.error = Some("Paste a valid Apple identityToken JWT (eyJ...).".into());
+                } else {
                     self.busy = true;
                     self.error = None;
-                    cx.emit(LoginEvent::CompleteKakao(pasted));
+                    cx.emit(LoginEvent::SignInApple {
+                        identity_token: token,
+                        nonce: (!nonce.is_empty()).then_some(nonce),
+                    });
+                }
+            }
+            Step::Token => {
+                let token = self.session_token.read(cx).text().trim().to_owned();
+                if token.is_empty() {
+                    self.error = Some("Paste a Pickle login session token (ls_...).".into());
                 } else {
-                    self.error = Some("Paste the whole kakao… address, or only its code.".into());
+                    self.busy = true;
+                    self.error = None;
+                    cx.emit(LoginEvent::SignInToken(token));
                 }
             }
             Step::Phone { .. } => match normalize_phone(self.phone.read(cx).text()) {
@@ -195,10 +287,20 @@ impl LoginView {
     }
 
     fn use_another_number(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy && matches!(self.step, Step::Apple | Step::Token) {
+            return;
+        }
         if matches!(self.step, Step::Kakao) {
             cx.emit(LoginEvent::CancelKakao);
         }
         self.code.update(cx, |code, cx| code.set_text("", cx));
+        self.kakao_code.update(cx, |code, cx| code.set_text("", cx));
+        self.apple_token
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.apple_nonce
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.session_token
+            .update(cx, |input, cx| input.set_text("", cx));
         window.focus(&self.phone.focus_handle(cx), cx);
         self.kakao_cancelled(cx);
     }
@@ -237,7 +339,9 @@ impl Focusable for LoginView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self.step {
             Step::Phone { .. } => self.phone.focus_handle(cx),
-            Step::Kakao => self.redirect.focus_handle(cx),
+            Step::Kakao => self.kakao_code.focus_handle(cx),
+            Step::Apple => self.apple_token.focus_handle(cx),
+            Step::Token => self.session_token.focus_handle(cx),
             Step::Code(_) => self.code.focus_handle(cx),
         }
     }
@@ -246,11 +350,22 @@ impl Focusable for LoginView {
 impl Render for LoginView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let waiting = matches!(self.step, Step::Kakao);
+        let is_apple = matches!(self.step, Step::Apple);
         let (prompt, input, action): (SharedString, _, _) = match &self.step {
             Step::Kakao => (
                 "Complete sign-in in your browser…".into(),
-                field("redirect", &self.redirect),
+                field("kakao-code", &self.kakao_code),
                 "Finish sign-in",
+            ),
+            Step::Apple => (
+                "Sign in with an Apple identityToken".into(),
+                field("apple-token", &self.apple_token),
+                "Sign in with Apple",
+            ),
+            Step::Token => (
+                "Sign in with an independent Pickle session token".into(),
+                field("session-token", &self.session_token),
+                "Sign in with token",
             ),
             Step::Phone {
                 verification_required,
@@ -308,28 +423,118 @@ impl Render for LoginView {
                     .text_color(theme::color(theme::TEXT_MUTED))
                     .child(prompt),
             )
-            .child(input)
-            .child(button);
+            .when(!waiting, |form| {
+                form.child(input)
+                    .when(is_apple, |form| {
+                        form.child(field("apple-nonce", &self.apple_nonce))
+                    })
+                    .child(button)
+            })
+            .when(waiting, |form| {
+                form.child(
+                    div()
+                        .text_size(theme::SMALL)
+                        .line_height(theme::SMALL_LINE)
+                        .text_color(theme::color(theme::TEXT_FAINT))
+                        .child("If the browser does not return automatically, paste the redirect URL or code:"),
+                )
+                .child(field("kakao-code", &self.kakao_code))
+                .child(
+                    div()
+                        .id("kakao-submit")
+                        .debug_selector(|| "kakao-submit".into())
+                        .w_full()
+                        .h(px(46.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme::color(theme::CHROME))
+                        .border_1()
+                        .border_color(theme::color(theme::HAIRLINE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(self.kakao_submitting, |button| button.opacity(0.5))
+                        .when(!self.kakao_submitting, |button| button.cursor_pointer())
+                        .child(if self.kakao_submitting {
+                            "Signing in…"
+                        } else {
+                            "Complete sign-in"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_kakao_code(cx))),
+                )
+            });
         if matches!(self.step, Step::Phone { .. }) {
-            form = form.child(
-                div()
-                    .id("kakao")
-                    .debug_selector(|| "kakao".into())
-                    .w_full()
-                    .h(px(50.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(theme::color(theme::CHROME))
-                    .border_1()
-                    .border_color(theme::color(theme::HAIRLINE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(self.busy, |button| button.opacity(0.5))
-                    .when(!self.busy, |button| button.cursor_pointer())
-                    .child("Continue with Kakao")
-                    .on_click(cx.listener(|this, _, _, cx| this.start_kakao(cx))),
-            );
+            form = form
+                .child(
+                    div()
+                        .id("kakao")
+                        .debug_selector(|| "kakao".into())
+                        .w_full()
+                        .h(px(50.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(theme::color(theme::CHROME))
+                        .border_1()
+                        .border_color(theme::color(theme::HAIRLINE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(self.busy, |button| button.opacity(0.5))
+                        .when(!self.busy, |button| button.cursor_pointer())
+                        .child("Continue with Kakao")
+                        .on_click(cx.listener(|this, _, _, cx| this.start_kakao(cx))),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("apple")
+                                .debug_selector(|| "apple".into())
+                                .flex_1()
+                                .h(px(44.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(theme::color(theme::CHROME))
+                                .border_1()
+                                .border_color(theme::color(theme::HAIRLINE))
+                                .text_size(theme::SMALL)
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(self.busy, |button| button.opacity(0.5))
+                                .when(!self.busy, |button| button.cursor_pointer())
+                                .child("Apple token")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_apple(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("token")
+                                .debug_selector(|| "token".into())
+                                .flex_1()
+                                .h(px(44.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(theme::color(theme::CHROME))
+                                .border_1()
+                                .border_color(theme::color(theme::HAIRLINE))
+                                .text_size(theme::SMALL)
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(self.busy, |button| button.opacity(0.5))
+                                .when(!self.busy, |button| button.cursor_pointer())
+                                .child("Session token")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_token(window, cx);
+                                })),
+                        ),
+                );
         }
         if let Some(error) = &self.error {
             form = form.child(
@@ -338,7 +543,10 @@ impl Render for LoginView {
                     .child(error.clone()),
             );
         }
-        if matches!(self.step, Step::Code(_) | Step::Kakao) {
+        if matches!(
+            self.step,
+            Step::Code(_) | Step::Kakao | Step::Apple | Step::Token
+        ) {
             form = form.child(
                 div()
                     .id("another")
@@ -346,10 +554,10 @@ impl Render for LoginView {
                     .pt(px(4.))
                     .cursor_pointer()
                     .text_color(theme::color(theme::LINK))
-                    .child(if waiting {
-                        "Cancel"
-                    } else {
+                    .child(if matches!(self.step, Step::Code(_)) {
                         "Use another number"
+                    } else {
+                        "Back"
                     })
                     .on_click(
                         cx.listener(|this, _, window, cx| this.use_another_number(window, cx)),
@@ -411,9 +619,18 @@ mod tests {
                 observed.borrow_mut().push(match event {
                     LoginEvent::StartKakao(_) => "kakao".to_owned(),
                     LoginEvent::CancelKakao => "cancel".to_owned(),
-                    LoginEvent::CompleteKakao(pasted) => pasted.clone(),
+                    LoginEvent::CompleteKakao(code) => format!("complete:{code}"),
                     LoginEvent::RequestCode(phone) => phone.clone(),
                     LoginEvent::VerifyCode(code) => code.clone(),
+                    LoginEvent::SignInApple {
+                        identity_token,
+                        nonce,
+                    } => format!(
+                        "apple:{}:{}",
+                        identity_token,
+                        nonce.as_deref().unwrap_or("")
+                    ),
+                    LoginEvent::SignInToken(tok) => format!("token:{tok}"),
                 });
             })
             .detach();
@@ -451,36 +668,92 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_pasted_kakao_redirect_finishes_the_pending_sign_in(cx: &mut gpui::TestAppContext) {
+    fn kakao_paste_emits_complete_kakao(cx: &mut gpui::TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
-        let (view, cx) = cx.add_window_view(|_, cx| LoginView::new(cx));
-        let pasted = Rc::new(RefCell::new(Vec::new()));
-        let observed = pasted.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            LoginView::new(cx)
+        });
+        cx.simulate_resize(gpui::size(px(440.), px(700.)));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = events.clone();
         cx.update(|_, cx| {
             cx.subscribe(&view, move |_, event, _| {
-                if let LoginEvent::CompleteKakao(text) = event {
-                    observed.borrow_mut().push(text.clone());
+                if let LoginEvent::CompleteKakao(value) = event {
+                    observed.borrow_mut().push(value.clone());
                 }
             })
             .detach();
         });
-        let redirect = format!("{}?code=abc", openpickle_api::kakao::KAKAO_REDIRECT_URI);
         view.update(cx, |view, cx| {
             view.start_kakao(cx);
-            view.redirect.update(cx, |input, cx| {
-                input.set_text("https://kauth.kakao.com/?x", cx)
+            view.kakao_code.update(cx, |input, cx| {
+                input.set_text(
+                    "kakao41aae57a320049f89503212f8452b399://oauth/?code=xyz",
+                    cx,
+                );
             });
-            view.submit(cx);
-            assert!(view.error.is_some());
-            assert!(!view.busy);
-            view.redirect
-                .update(cx, |input, cx| input.set_text(&format!(" {redirect} "), cx));
-            view.submit(cx);
-            assert!(view.busy);
-            assert!(view.error.is_none());
-            assert!(view.is_kakao_attempt(1));
+            view.submit_kakao_code(cx);
         });
-        assert_eq!(&*pasted.borrow(), &[redirect]);
+        assert_eq!(
+            &*events.borrow(),
+            &["kakao41aae57a320049f89503212f8452b399://oauth/?code=xyz"]
+        );
+    }
+
+    #[gpui::test]
+    fn apple_and_token_steps_emit_events(cx: &mut gpui::TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            LoginView::new(cx)
+        });
+        cx.simulate_resize(gpui::size(px(440.), px(700.)));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event, _| match event {
+                LoginEvent::SignInApple {
+                    identity_token,
+                    nonce,
+                } => observed.borrow_mut().push(format!(
+                    "apple:{}:{}",
+                    identity_token,
+                    nonce.as_deref().unwrap_or("")
+                )),
+                LoginEvent::SignInToken(tok) => observed.borrow_mut().push(format!("token:{tok}")),
+                _ => {}
+            })
+            .detach();
+        });
+        let click = |cx: &mut gpui::VisualTestContext, selector| {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        };
+
+        click(cx, "apple");
+        view.update(cx, |view, cx| {
+            view.apple_token
+                .update(cx, |i, cx| i.set_text("hdr.pay.sig", cx));
+            view.apple_nonce
+                .update(cx, |i, cx| i.set_text("nonce-1", cx));
+        });
+        click(cx, "submit");
+        view.update(cx, |view, cx| view.failed("retry", cx));
+        click(cx, "another");
+
+        click(cx, "token");
+        view.update(cx, |view, cx| {
+            view.session_token
+                .update(cx, |i, cx| i.set_text("ls_independent_1", cx));
+        });
+        click(cx, "submit");
+
+        assert_eq!(
+            &*events.borrow(),
+            &["apple:hdr.pay.sig:nonce-1", "token:ls_independent_1"]
+        );
     }
 
     #[test]

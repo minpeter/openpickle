@@ -54,6 +54,11 @@ servers the iOS app does, with your own account.
   [Omarchy](https://omarchy.org) `colors.toml` live theme sync, single-instance Kakao OAuth
   callback handoff over a private Unix socket, and Arch/Omarchy packaging. See
   [`crates/openpickle-desktop/linux/README.md`](crates/openpickle-desktop/linux/README.md).
+- **ACP server for coding agents (`openpickle-acp`).** Native Rust
+  [Agent Client Protocol (ACP v1)](https://agentclientprotocol.com) adapter for T3 Code, Zed, and
+  other ACP clients, with an isolated login session, SSE streaming, interactive request-card
+  permissions, image attachments, and slash commands. See
+  [`crates/openpickle-acp/README.md`](crates/openpickle-acp/README.md).
 
 <p align="center">
   <img src="docs/screenshots/phone-card.png" alt="A call Pickle placed for you: its card in the chat, over the end of the transcript" height="540" />
@@ -161,7 +166,8 @@ The notes on the API (endpoints, phone sign-in, login sessions, the event stream
 | Path | What it is |
 | --- | --- |
 | [`crates/openpickle-desktop`](crates/openpickle-desktop/README.md) | The native app: GPUI views, a backend thread for network and disk work, live Omarchy theming, and macOS, Windows, and Linux packaging. |
-| [`crates/openpickle-api`](crates/openpickle-api/) | The Rust SDK used by the desktop app, including SMS and Kakao login, session refresh, chat and events, attachments, task handoffs, and phone-call transcript and end-call requests. |
+| [`crates/openpickle-acp`](crates/openpickle-acp/README.md) | Native Rust ACP v1 server & CLI (`openpickle-acp`) for T3 Code, Zed, and other ACP clients. |
+| [`crates/openpickle-api`](crates/openpickle-api/) | The Rust SDK used by the desktop app and ACP server, including SMS, Kakao, Apple/Google, and Passkey login, session refresh, chat and events, request-card answers, attachments, task handoffs, and phone-call transcript and end-call requests. |
 | [`ts/`](ts/README.md) | The TypeScript SDK, a smaller Bun CLI with SMS-only login, and the API notes. |
 | [`skills/pickle-sessions`](skills/pickle-sessions/SKILL.md) | A read-only agent skill for searching the desktop app's local conversation cache. |
 
