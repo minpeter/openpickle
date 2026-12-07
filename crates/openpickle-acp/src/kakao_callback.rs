@@ -191,9 +191,16 @@ pub mod linux {
         let apps = data_home.join("applications");
         fs::create_dir_all(&apps)?;
         let path = apps.join(DESKTOP_NAME);
+        let exe_escaped = exe
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+            .replace('%', "%%");
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=OpenPickle OAuth Sign-In\nNoDisplay=true\nExec={} oauth-callback %u\nMimeType={mime};\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=OpenPickle OAuth Sign-In\nNoDisplay=true\nExec=\"{exe_escaped}\" oauth-callback %u\nMimeType={mime};\n"
         );
         fs::write(&path, content)?;
         let _ = Command::new("xdg-mime")

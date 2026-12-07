@@ -451,7 +451,8 @@ fn read_token_argument(value: &str, flag: &str) -> Result<String, Box<dyn std::e
         return Ok(std::fs::read_to_string(path)?.trim().to_owned());
     }
     Err(format!(
-        "{flag} `{trimmed}` is neither a JWT (three dot-separated segments) nor a readable file"
+        "{flag} ({} bytes) is neither a JWT (three dot-separated segments) nor a readable file",
+        trimmed.len()
     )
     .into())
 }

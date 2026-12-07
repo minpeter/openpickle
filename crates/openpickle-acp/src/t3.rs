@@ -105,8 +105,11 @@ pub fn register_in_t3_settings(
         entry.insert("enabled".into(), json!(enabled));
         entry.insert("usageAccess".into(), json!(usage_access));
         entry.insert("config".into(), Value::Object(config));
-        providers.insert(DEFAULT_PROVIDER_ID.into(), Value::Object(entry));
-        true
+        let unchanged = existing == Some(&entry);
+        if !unchanged {
+            providers.insert(DEFAULT_PROVIDER_ID.into(), Value::Object(entry));
+        }
+        !unchanged
     };
 
     let mut backup_path = None;

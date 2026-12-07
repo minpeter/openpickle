@@ -1211,7 +1211,7 @@ impl AcpAgent for PickleAcpDriver {
                                     .drain_history_delta_once(
                                         &client,
                                         &room_id,
-                                        last_seq,
+                                        delta_cursor,
                                         &ctx.handle,
                                         &mut emitted_by_msg,
                                         &mut handled_requests,
@@ -1219,6 +1219,9 @@ impl AcpAgent for PickleAcpDriver {
                                         false,
                                     )
                                     .await;
+                                if new_seq > delta_cursor {
+                                    delta_cursor = new_seq;
+                                }
                                 if new_seq > last_seq {
                                     last_seq = new_seq;
                                 }
@@ -1479,6 +1482,29 @@ impl AcpAgent for PickleAcpDriver {
                                     }
                                     let active = pending_handoffs.values().any(|h| !h.finished);
                                     if !active {
+                                        if !received_any_assistant {
+                                            let (new_seq, got_asst) = self
+                                                .drain_history_delta_once(
+                                                    &client,
+                                                    &room_id,
+                                                    delta_cursor,
+                                                    &ctx.handle,
+                                                    &mut emitted_by_msg,
+                                                    &mut handled_requests,
+                                                    &mut seen_subagents,
+                                                    false,
+                                                )
+                                                .await;
+                                            if new_seq > delta_cursor {
+                                                delta_cursor = new_seq;
+                                            }
+                                            if new_seq > last_seq {
+                                                last_seq = new_seq;
+                                            }
+                                            if got_asst {
+                                                received_any_assistant = true;
+                                            }
+                                        }
                                         if received_any_assistant
                                             && (!saw_subagent || post_handoff_assistant_received)
                                         {
@@ -1811,15 +1837,13 @@ impl PickleAcpDriver {
                 if item.role == "assistant"
                     && let Some(raw) = item.text.as_deref()
                 {
-                    let cleaned = clean_pickle_text(raw);
-                    if !cleaned.is_empty()
-                        && emitted_by_msg.get(&item.id).map(String::as_str)
-                            != Some(cleaned.as_str())
-                    {
-                        handle.send_text(&cleaned, Some(&item.id));
-                        emitted_by_msg.insert(item.id.clone(), cleaned);
-                        emitted_any_assistant = true;
-                    }
+                    emit_delta(
+                        handle,
+                        emitted_by_msg,
+                        &mut emitted_any_assistant,
+                        &item.id,
+                        raw,
+                    );
                 } else if item.role == "subagent"
                     && emit_subagents_completed
                     && seen_subagents.insert(item.id.clone())

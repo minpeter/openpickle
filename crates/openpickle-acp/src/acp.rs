@@ -522,11 +522,17 @@ where
             .await;
             if let Some(id) = id {
                 match outcome {
-                    Ok(result) => send_result(&out_tx, id, result),
+                    Ok((result, post_updates)) => {
+                        send_result(&out_tx, id, result);
+                        for note in post_updates {
+                            let _ = out_tx.send(note);
+                        }
+                    }
                     Err(err) => send_error(&out_tx, id, err),
                 }
             }
         });
+        in_flight_tasks.retain(|t: &tokio::task::JoinHandle<()>| !t.is_finished());
         in_flight_tasks.push(task);
     }
 
@@ -561,17 +567,20 @@ async fn dispatch<A: AcpAgent>(
     active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     session_cwds: Arc<Mutex<HashMap<String, String>>>,
     next_call_id: Arc<AtomicU64>,
-) -> Result<Value, AcpError> {
+) -> Result<(Value, Vec<Value>), AcpError> {
     match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": ACP_PROTOCOL_VERSION,
-            "agentCapabilities": agent.capabilities(),
-            "authMethods": agent.auth_methods(),
-            "agentInfo": agent.info(),
-        })),
+        "initialize" => Ok((
+            json!({
+                "protocolVersion": ACP_PROTOCOL_VERSION,
+                "agentCapabilities": agent.capabilities(),
+                "authMethods": agent.auth_methods(),
+                "agentInfo": agent.info(),
+            }),
+            Vec::new(),
+        )),
         "authenticate" | "auth/login" => {
             if agent.is_authenticated().await {
-                Ok(json!({}))
+                Ok((json!({}), Vec::new()))
             } else {
                 Err(AcpError::auth_required(
                     "Use terminal sign-in (`openpickle-acp login`) or set PICKLE_SESSION_TOKEN.",
@@ -580,7 +589,7 @@ async fn dispatch<A: AcpAgent>(
         }
         "logout" | "auth/logout" => {
             agent.logout().await?;
-            Ok(json!({}))
+            Ok((json!({}), Vec::new()))
         }
         "session/new" => {
             let cwd = extract_cwd(params);
@@ -589,31 +598,32 @@ async fn dispatch<A: AcpAgent>(
                 .lock()
                 .await
                 .insert(setup.session_id.clone(), cwd);
+            let mut post_updates = Vec::new();
             if !setup.available_commands.is_empty() {
-                let handle = SessionHandle {
-                    session_id: setup.session_id.clone(),
-                    outbound: out_tx.clone(),
-                    pending_client_calls,
-                    next_call_id,
-                };
-                let cmds = setup.available_commands.clone();
-                tokio::spawn(async move {
-                    tokio::task::yield_now().await;
-                    handle.emit_update(json!({
-                        "sessionUpdate": "available_commands_update",
-                        "availableCommands": cmds,
-                    }));
-                });
+                post_updates.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": setup.session_id,
+                        "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": setup.available_commands,
+                        }
+                    }
+                }));
             }
-            Ok(json!({
-                "sessionId": setup.session_id,
-                "configOptions": setup.config_options,
-            }))
+            Ok((
+                json!({
+                    "sessionId": setup.session_id,
+                    "configOptions": setup.config_options,
+                }),
+                post_updates,
+            ))
         }
         "session/list" => {
             let cwd = extract_cwd(params);
             let sessions = agent.list_sessions(cwd).await?;
-            Ok(json!({ "sessions": sessions }))
+            Ok((json!({ "sessions": sessions }), Vec::new()))
         }
         "session/load" | "session/resume" => {
             let session_id = required_str(params, "sessionId")?;
@@ -625,20 +635,27 @@ async fn dispatch<A: AcpAgent>(
                 next_call_id,
             };
             let setup = agent
-                .load_session(session_id.clone(), cwd.clone(), handle.clone())
+                .load_session(session_id.clone(), cwd.clone(), handle)
                 .await?;
-            session_cwds.lock().await.insert(session_id, cwd);
+            session_cwds.lock().await.insert(session_id.clone(), cwd);
+            let mut post_updates = Vec::new();
             if !setup.available_commands.is_empty() {
-                let cmds = setup.available_commands.clone();
-                tokio::spawn(async move {
-                    tokio::task::yield_now().await;
-                    handle.emit_update(json!({
-                        "sessionUpdate": "available_commands_update",
-                        "availableCommands": cmds,
-                    }));
-                });
+                post_updates.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": setup.available_commands,
+                        }
+                    }
+                }));
             }
-            Ok(json!({ "configOptions": setup.config_options }))
+            Ok((
+                json!({ "configOptions": setup.config_options }),
+                post_updates,
+            ))
         }
         "session/close" | "session/delete" => {
             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
@@ -647,7 +664,7 @@ async fn dispatch<A: AcpAgent>(
                 }
                 session_cwds.lock().await.remove(sid);
             }
-            Ok(json!({}))
+            Ok((json!({}), Vec::new()))
         }
         "session/set_config_option" => {
             let session_id = required_str(params, "sessionId")?;
@@ -674,7 +691,7 @@ async fn dispatch<A: AcpAgent>(
                     }
                 }
             }));
-            Ok(json!({ "configOptions": updated }))
+            Ok((json!({ "configOptions": updated }), Vec::new()))
         }
         "session/set_model" => {
             let session_id = required_str(params, "sessionId")?;
@@ -693,7 +710,7 @@ async fn dispatch<A: AcpAgent>(
                     }
                 }
             }));
-            Ok(json!({}))
+            Ok((json!({}), Vec::new()))
         }
         "session/prompt" => {
             let session_id = required_str(params, "sessionId")?;
@@ -737,7 +754,7 @@ async fn dispatch<A: AcpAgent>(
                 .await;
             active_turns.lock().await.remove(&session_id);
             let stop_reason = result?;
-            Ok(json!({ "stopReason": stop_reason.as_str() }))
+            Ok((json!({ "stopReason": stop_reason.as_str() }), Vec::new()))
         }
         _ => Err(AcpError::new(
             error_codes::METHOD_NOT_FOUND,

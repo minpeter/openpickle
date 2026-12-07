@@ -343,7 +343,6 @@ async fn streams_sse_replies_and_answers_agent_request_cards_via_permission_prom
     let _ = std::fs::remove_dir_all(store.root());
 }
 
-
 #[tokio::test]
 async fn suspended_account_surfaces_clear_error_without_retrying() {
     let server = MockPickleServer::start(|_, path, _| {
@@ -395,7 +394,6 @@ async fn suspended_account_surfaces_clear_error_without_retrying() {
     let _ = srv.await;
     let _ = std::fs::remove_dir_all(store.root());
 }
-
 
 #[tokio::test]
 async fn unwraps_t3_prompt_envelope_and_supports_turn1_slash_commands() {
@@ -518,7 +516,6 @@ async fn unwraps_t3_prompt_envelope_and_supports_turn1_slash_commands() {
     let _ = srv.await;
     let _ = std::fs::remove_dir_all(store.root());
 }
-
 
 #[tokio::test]
 async fn waits_for_active_phone_handoff_and_delivers_post_call_summary() {
@@ -742,7 +739,6 @@ async fn waits_for_active_phone_handoff_and_delivers_post_call_summary() {
     let _ = srv.await;
     let _ = std::fs::remove_dir_all(store.root());
 }
-
 
 #[tokio::test]
 async fn catches_up_missed_idle_messages_and_deduplicates_thinking_and_supports_pair_rooms() {
@@ -1033,7 +1029,6 @@ async fn catches_up_missed_idle_messages_and_deduplicates_thinking_and_supports_
     let _ = std::fs::remove_dir_all(store.root());
 }
 
-
 #[tokio::test]
 async fn excludes_observer_rooms_and_catches_missed_otp_agent_request_via_delta() {
     let server = MockPickleServer::start(move |method, path, _| match (method, path) {
@@ -1226,7 +1221,9 @@ async fn excludes_observer_rooms_and_catches_missed_otp_agent_request_via_delta(
         "expected OTP card to be recovered via delta drain: {combined:?}"
     );
     assert_eq!(
-        combined.matches("알리익스프레스 로그인 창부터 띄울게요.").count(),
+        combined
+            .matches("알리익스프레스 로그인 창부터 띄울게요.")
+            .count(),
         1,
         "assistant message must not be duplicated: {combined:?}"
     );
