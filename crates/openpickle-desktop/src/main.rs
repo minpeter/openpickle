@@ -19,10 +19,7 @@ fn main() {
     // Windows starts a new process for each Kakao callback link. The pending sign-in lives in
     // the instance already running, so a link is useful only there.
     #[cfg(windows)]
-    if let Some(link) = first_arg
-        .as_deref()
-        .and_then(kakao_callback::callback)
-    {
+    if let Some(link) = first_arg.as_deref().and_then(kakao_callback::callback) {
         match kakao_callback::forward(&link) {
             Ok(()) => return,
             Err(kakao_callback::ForwardError::NoInstance) => {}
@@ -147,7 +144,11 @@ fn main() {
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if openpickle_desktop::theme::reload_omarchy() {
+                    let changed = cx
+                        .background_executor()
+                        .spawn(async { openpickle_desktop::theme::reload_omarchy() })
+                        .await;
+                    if changed {
                         cx.update(|cx| cx.refresh_windows());
                     }
                 }

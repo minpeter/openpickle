@@ -47,7 +47,6 @@ use crate::{
 #[cfg(not(target_os = "linux"))]
 const UNREGISTERED_KAKAO_CALLBACK: &str = "Could not register the Kakao callback. Install and launch OpenPickle.app on macOS 12 or later, then try again.";
 #[cfg(windows)]
-#[cfg(not(target_os = "linux"))]
 const UNREGISTERED_KAKAO_CALLBACK: &str =
     "Could not register OpenPickle for the Kakao callback in the Windows registry.";
 
@@ -271,10 +270,25 @@ impl Shell {
                 {
                     #[cfg(target_os = "linux")]
                     {
-                        let _ = crate::kakao_linux::register_scheme();
-                        if crate::kakao_linux::open_browser(&url).is_err() {
-                            cx.open_url(&url);
-                        }
+                        let login = login.downgrade();
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .spawn(async {
+                                    let _ = crate::kakao_linux::register_scheme();
+                                })
+                                .await;
+                            login
+                                .update(cx, |login, cx| {
+                                    if !login.is_kakao_attempt(attempt) {
+                                        return;
+                                    }
+                                    if crate::kakao_linux::open_browser(&url).is_err() {
+                                        cx.open_url(&url);
+                                    }
+                                })
+                                .ok();
+                        })
+                        .detach();
                     }
                     #[cfg(not(target_os = "linux"))]
                     {

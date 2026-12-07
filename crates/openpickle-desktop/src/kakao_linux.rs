@@ -199,26 +199,37 @@ pub fn register_scheme() -> io::Result<()> {
             .join("applications");
         fs::create_dir_all(&apps_dir)?;
         let desktop_file = apps_dir.join(DESKTOP_ID);
-        let exe_escaped = exe.display().to_string().replace('"', "\\\"");
-        let contents = format!(
-            "[Desktop Entry]\n\
-             Type=Application\n\
-             Name=OpenPickle\n\
-             Comment=Native desktop app for Pickle\n\
-             Exec=\"{exe_escaped}\" %u\n\
-             Icon=openpickle\n\
-             Terminal=false\n\
-             Categories=Network;Chat;\n\
-             StartupWMClass=openpickle\n\
-             MimeType={mime};\n"
-        );
-        fs::write(&desktop_file, contents)?;
-        let _ = Command::new("update-desktop-database")
-            .arg(&apps_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let exe_str = exe.display().to_string();
+        let already_matches = fs::read_to_string(&desktop_file)
+            .map(|existing| existing.contains(&exe_str) && existing.contains(&mime))
+            .unwrap_or(false);
+        if !already_matches {
+            let exe_escaped = exe_str
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
+                .replace('%', "%%");
+            let contents = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=OpenPickle\n\
+                 Comment=Native desktop app for Pickle\n\
+                 Exec=\"{exe_escaped}\" %u\n\
+                 Icon=openpickle\n\
+                 Terminal=false\n\
+                 Categories=Network;Chat;\n\
+                 StartupWMClass=openpickle\n\
+                 MimeType={mime};\n"
+            );
+            fs::write(&desktop_file, contents)?;
+            let _ = Command::new("update-desktop-database")
+                .arg(&apps_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     let status = Command::new("xdg-mime")

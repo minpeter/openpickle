@@ -113,16 +113,16 @@ impl OmarchyPalette {
         let dark_bg = hex("dark_background");
         let darker_bg = hex("darker_background");
         let lighter_bg = hex("lighter_background");
-        let selection = hex("selection");
-        let muted = hex("muted");
+        let selection = hex("selection").or_else(|| hex("selection_background"));
+        let muted = hex("muted").or_else(|| hex("color8"));
         let dark_fg = hex("dark_foreground");
         let light_fg = hex("light_foreground");
         let accent = hex("accent");
-        let blue = hex("blue");
-        let cyan = hex("cyan");
-        let green = hex("green");
-        let red = hex("red");
-        let orange = hex("orange");
+        let blue = hex("blue").or_else(|| hex("color4"));
+        let cyan = hex("cyan").or_else(|| hex("color6"));
+        let green = hex("green").or_else(|| hex("color2"));
+        let red = hex("red").or_else(|| hex("color1"));
+        let orange = hex("orange").or_else(|| hex("color3"));
 
         let (
             surface,
@@ -366,12 +366,17 @@ pub fn omarchy_colors_path() -> Option<PathBuf> {
 /// Reloads the Omarchy palette from disk if present. Returns `true` when the active palette
 /// changed so callers can repaint open windows.
 pub fn reload_omarchy() -> bool {
-    let next = omarchy_colors_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|raw| {
-            let palette = OmarchyPalette::parse_toml(&raw)?;
-            Some(OmarchyState { raw, palette })
-        });
+    let raw = omarchy_colors_path().and_then(|path| fs::read_to_string(path).ok());
+    if let Ok(guard) = OMARCHY.read()
+        && guard.as_ref().map(|s| s.raw.as_str()) == raw.as_deref()
+    {
+        return false;
+    }
+
+    let next = raw.and_then(|raw| {
+        let palette = OmarchyPalette::parse_toml(&raw)?;
+        Some(OmarchyState { raw, palette })
+    });
 
     let Ok(mut guard) = OMARCHY.write() else {
         return false;
