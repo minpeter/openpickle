@@ -5,6 +5,7 @@
 
 pub mod attachment;
 mod client;
+pub mod content;
 pub mod events;
 pub mod kakao;
 pub mod passkey;

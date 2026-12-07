@@ -126,6 +126,14 @@ pub struct PromptImage {
     pub mime_type: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanEntry {
+    pub content: String,
+    pub priority: String,
+    pub status: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionOption {
@@ -245,6 +253,99 @@ impl SessionHandle {
         self.emit_update(update);
     }
 
+    pub fn send_image(&self, data_base64: &str, mime_type: &str, message_id: Option<&str>) {
+        if data_base64.is_empty() || mime_type.is_empty() {
+            return;
+        }
+        let mut update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "image",
+                "data": data_base64,
+                "mimeType": mime_type,
+            },
+        });
+        if let Some(id) = message_id {
+            update["messageId"] = json!(id);
+        }
+        self.emit_update(update);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_resource_link(
+        &self,
+        uri: &str,
+        name: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        mime_type: Option<&str>,
+        size: Option<i64>,
+        message_id: Option<&str>,
+    ) {
+        if uri.is_empty() || name.is_empty() {
+            return;
+        }
+        let mut content = json!({
+            "type": "resource_link",
+            "uri": uri,
+            "name": name,
+        });
+        if let Some(t) = title.filter(|s| !s.is_empty()) {
+            content["title"] = json!(t);
+        }
+        if let Some(d) = description.filter(|s| !s.is_empty()) {
+            content["description"] = json!(d);
+        }
+        if let Some(m) = mime_type.filter(|s| !s.is_empty()) {
+            content["mimeType"] = json!(m);
+        }
+        if let Some(sz) = size.filter(|&n| n >= 0) {
+            content["size"] = json!(sz);
+        }
+        let mut update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": content,
+        });
+        if let Some(id) = message_id {
+            update["messageId"] = json!(id);
+        }
+        self.emit_update(update);
+    }
+
+    pub fn send_plan(&self, entries: &[PlanEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        self.emit_update(json!({
+            "sessionUpdate": "plan",
+            "entries": entries,
+        }));
+    }
+
+    pub fn send_session_info(&self, title: Option<&str>, updated_at: Option<&str>) {
+        let mut update = json!({
+            "sessionUpdate": "session_info_update",
+        });
+        if let Some(t) = title.filter(|s| !s.is_empty()) {
+            update["title"] = json!(t);
+        }
+        if let Some(ts) = updated_at.filter(|s| !s.is_empty()) {
+            update["updatedAt"] = json!(ts);
+        }
+        self.emit_update(update);
+    }
+
+    pub fn send_usage(&self, used: i64, size: i64) {
+        if size <= 0 {
+            return;
+        }
+        self.emit_update(json!({
+            "sessionUpdate": "usage_update",
+            "used": used.max(0),
+            "size": size,
+        }));
+    }
+
     pub fn send_user_text(&self, text: &str, message_id: Option<&str>) {
         if text.is_empty() {
             return;
@@ -276,11 +377,22 @@ impl SessionHandle {
         status: &str,
         raw_input: Option<Value>,
     ) {
+        self.send_tool_call_with_kind(tool_call_id, title, "other", status, raw_input);
+    }
+
+    pub fn send_tool_call_with_kind(
+        &self,
+        tool_call_id: &str,
+        title: &str,
+        kind: &str,
+        status: &str,
+        raw_input: Option<Value>,
+    ) {
         let mut update = json!({
             "sessionUpdate": "tool_call",
             "toolCallId": tool_call_id,
             "title": title,
-            "kind": "other",
+            "kind": kind,
             "status": status,
         });
         if let Some(input) = raw_input {
@@ -290,16 +402,33 @@ impl SessionHandle {
     }
 
     pub fn update_tool_call(&self, tool_call_id: &str, status: &str, text_output: Option<&str>) {
+        self.update_tool_call_rich(tool_call_id, status, None, text_output, None);
+    }
+
+    pub fn update_tool_call_rich(
+        &self,
+        tool_call_id: &str,
+        status: &str,
+        title: Option<&str>,
+        text_output: Option<&str>,
+        raw_output: Option<Value>,
+    ) {
         let mut update = json!({
             "sessionUpdate": "tool_call_update",
             "toolCallId": tool_call_id,
             "status": status,
         });
-        if let Some(text) = text_output {
+        if let Some(t) = title.filter(|s| !s.is_empty()) {
+            update["title"] = json!(t);
+        }
+        if let Some(text) = text_output.filter(|s| !s.is_empty()) {
             update["content"] = json!([{
                 "type": "content",
                 "content": { "type": "text", "text": text },
             }]);
+        }
+        if let Some(out) = raw_output {
+            update["rawOutput"] = out;
         }
         self.emit_update(update);
     }

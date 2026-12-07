@@ -1303,3 +1303,261 @@ async fn concurrent_clients_sharing_session_store_rotate_once_without_token_reus
 
     let _ = std::fs::remove_dir_all(store.root());
 }
+
+#[tokio::test]
+async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let handoff_polls = Arc::new(AtomicUsize::new(0));
+    let handoff_polls_clone = handoff_polls.clone();
+
+    let server = MockPickleServer::start(move |method, path, _body| {
+        let base_path = path.split('?').next().unwrap_or(path);
+        match (method, base_path) {
+            ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+            ("GET", "/api/rooms/room-char-1/history") => MockReply::json(
+                200,
+                json!({
+                    "v": 1,
+                    "messages": [{
+                        "role": "assistant",
+                        "id": "hist-1",
+                        "text": "<bubble>예약 카드야</bubble>\n\n```card\n# 점심 예약\n- **시간** 오후 1시\n```",
+                        "at": 1.0,
+                        "seq": 50,
+                        "inline_files": {
+                            "attachments/2026-12-08/menu.pdf": "https://cdn.example.com/menu.pdf?sig=1"
+                        },
+                        "file_meta": {
+                            "attachments/2026-12-08/menu.pdf": {
+                                "name": "menu.pdf",
+                                "size": 10240,
+                                "pages": 2
+                            }
+                        }
+                    }],
+                    "reactions": [],
+                    "card_states": [],
+                    "window_max_seq": 50,
+                    "head_seq": 50,
+                    "log_epoch": "e1",
+                    "projection_version": 1,
+                    "read_seq": 50
+                })
+                .to_string(),
+            ),
+            ("POST", "/api/rooms/room-char-1/messages") => MockReply::json(
+                200,
+                r#"{"status":"ok","responder":"character","seq":1051}"#,
+            ),
+            ("GET", "/api/events") => MockReply::sse(concat!(
+                "event: chat\ndata: {\"v\":1,\"kind\":\"subagent\",\"role\":\"subagent\",\"id\":\"sub-1\",\"seq\":1052,\"prev_seq\":1051,\"channel\":\"chat\",\"at\":1.0,\"title\":\"식당 전화\",\"path\":\"handoffs/call-1\"}\n\n",
+                "event: chat\ndata: {\"v\":1,\"kind\":\"assistant\",\"role\":\"assistant\",\"id\":\"asst-1053\",\"seq\":1053,\"at\":2.0,\"channel\":\"chat\",\"parts\":[0],\"prev_seq\":1052,\"text\":\"<bubble>예약 완료!</bubble>\\n\\n```card\\n# 확정\\n- **인원** 2명\\n```\"}\n\n",
+                "event: chat\ndata: {\"v\":1,\"kind\":\"responder\",\"state\":\"chat_turn_finished\"}\n\n",
+            )),
+            ("GET", "/api/screens/handoffs") => {
+                let n = handoff_polls_clone.fetch_add(1, Ordering::SeqCst);
+                let state = if n == 0 { "running" } else { "done" };
+                MockReply::json(
+                    200,
+                    json!({
+                        "kind": "handoffs",
+                        "items": [{
+                            "name": "call-1",
+                            "title": "식당 전화",
+                            "state": state,
+                            "requested_at_epoch_ms": 1000.0,
+                            "time_text": "now",
+                            "phone_call_id": "call-live-1"
+                        }],
+                        "handoff_estimate_pct": if n == 0 { 50.0 } else { 100.0 },
+                        "active_items": [],
+                        "recent_items": [],
+                        "active_count": if n == 0 { 1 } else { 0 },
+                        "recent_count": 1,
+                        "sections": []
+                    })
+                    .to_string(),
+                )
+            }
+            ("GET", "/api/screens/handoff") => {
+                let done = handoff_polls.load(Ordering::SeqCst) > 1;
+                MockReply::json(
+                    200,
+                    json!({
+                        "kind": "handoff",
+                        "state": if done { "done" } else { "running" },
+                        "title": "식당 전화",
+                        "requested_at_epoch_ms": 1000.0,
+                        "plan_blocks": [{
+                            "type": "prose",
+                            "markdown": "- [x] 번호 확인\n- [ ] 전화 예약"
+                        }],
+                        "log_entries": [],
+                        "log_nodes": []
+                    })
+                    .to_string(),
+                )
+            }
+            ("GET", "/api/phone-calls/call-live-1") => MockReply::json(
+                200,
+                json!({
+                    "kind": "phone_call",
+                    "call_id": "call-live-1",
+                    "title": "식당 예약 통화",
+                    "subtitle_lead": "",
+                    "counterpart_label": "식당",
+                    "subtitle_tail": "",
+                    "started_label": "now",
+                    "live": true,
+                    "hangup_requested": false,
+                    "footer": "통화 중",
+                    "lines": [{
+                        "id": "l1",
+                        "line_id": "l1",
+                        "speaker": "me",
+                        "text": "2명 예약 부탁드려요",
+                        "joins_previous": false,
+                        "joins_next": false
+                    }],
+                    "duration_s": 12
+                })
+                .to_string(),
+            ),
+            ("GET", "/api/rooms/room-char-1/history/delta") => MockReply::json(
+                200,
+                r#"{"v":1,"items":[],"reactions":[],"card_states":[],"next_after":1053,"has_more":false,"head_seq":1053,"log_epoch":"e1","projection_version":1,"read_seq":1053}"#,
+            ),
+            ("PUT", "/api/rooms/room-char-1/read") => MockReply::json(200, r#"{"status":"ok"}"#),
+            _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+        }
+    })
+    .await;
+
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_rich".into(),
+            access_token: Some(fake_jwt(3600)),
+            expires_at: None,
+            user_id: Some("u-rich".into()),
+            device_id: "DEV-RICH".into(),
+            base_url: Some(server.url.clone()),
+        })
+        .unwrap();
+
+    let driver = Arc::new(PickleAcpDriver::new(test_config(
+        store.clone(),
+        server.url.clone(),
+    )));
+
+    let (client_in, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+    let srv = tokio::spawn(serve_io(driver, BufReader::new(server_in), server_out));
+    let mut writer = client_in;
+    let mut reader = BufReader::new(client_out).lines();
+
+    let mut responses = Vec::new();
+    for (req_id, req) in [
+        (
+            1,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}),
+        ),
+        (
+            2,
+            json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"room-char-1","cwd":"."}}),
+        ),
+        (
+            3,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"room-char-1","prompt":[{"type":"text","text":"식당 예약해줘"}]}}),
+        ),
+    ] {
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            let done = msg.get("id") == Some(&json!(req_id));
+            responses.push(msg);
+            if done {
+                break;
+            }
+        }
+    }
+
+    let updates: Vec<&Value> = responses
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .filter_map(|m| m.get("params").and_then(|p| p.get("update")))
+        .collect();
+
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.get("sessionUpdate").and_then(Value::as_str) == Some("session_info_update")),
+        "expected session_info_update: {updates:#?}"
+    );
+    let all_text: String = updates
+        .iter()
+        .filter(|u| u.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk"))
+        .filter_map(|u| {
+            u.get("content")
+                .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("### 점심 예약"),
+        "missing history card title: {all_text}"
+    );
+    assert!(
+        all_text.contains("- **시간:** 오후 1시"),
+        "missing history card field: {all_text}"
+    );
+    assert!(
+        all_text.contains("### 확정"),
+        "missing live card title: {all_text}"
+    );
+    assert!(
+        !all_text.contains("```card"),
+        "raw card fence leaked: {all_text}"
+    );
+
+    assert!(
+        updates.iter().any(|u| {
+            u.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+                && u.get("content")
+                    .and_then(|c| c.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("resource_link")
+                && u.get("content")
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("menu.pdf")
+        }),
+        "expected resource_link for menu.pdf: {updates:#?}"
+    );
+
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.get("sessionUpdate").and_then(Value::as_str) == Some("plan")),
+        "expected ACP plan update from handoff: {updates:#?}"
+    );
+
+    assert!(
+        updates.iter().any(|u| {
+            u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call_update")
+                && u.to_string().contains("2명 예약 부탁드려요")
+        }),
+        "expected live phone call transcript in tool_call_update: {updates:#?}"
+    );
+
+    drop(writer);
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(store.root());
+}

@@ -19,9 +19,10 @@ use tokio::sync::Mutex;
 
 use crate::acp::{
     AcpAgent, AcpError, AvailableCommand, AvailableCommandInput, BoxFuture, ImplementationInfo,
-    PermissionOption, PermissionOutcome, PromptContext, SessionConfigOption,
+    PermissionOption, PermissionOutcome, PlanEntry, PromptContext, SessionConfigOption,
     SessionConfigSelectOption, SessionHandle, SessionInfo, SessionSetup, StopReason,
 };
+use crate::converter;
 use crate::format::{clean_pickle_text, unwrap_t3_prompt_envelope};
 use crate::store::SessionStore;
 
@@ -91,6 +92,7 @@ struct ActiveHandoff {
     title: String,
     name: String,
     last_status_text: Option<String>,
+    last_plan: Option<Vec<PlanEntry>>,
     missing_polls: u8,
     finished: bool,
 }
@@ -652,23 +654,47 @@ impl PickleAcpDriver {
                 let mut note = format!(
                     "\n\n> **Login required ({target})**: T3 Code cannot render Pickle's native login/vault window directly. Please complete sign-in inside the Pickle phone app (never paste passwords in chat), then send a follow-up message."
                 );
-                if let Ok(live) = client.get_chat_request_live_view(request_id).await
-                    && let Some(url) = extract_live_view_url(&live)
-                {
+                let live_url = client
+                    .get_chat_request_live_view(request_id)
+                    .await
+                    .ok()
+                    .and_then(|live| extract_live_view_url(&live).map(str::to_owned));
+                if let Some(url) = live_url.as_deref() {
                     note.push_str(&format!("\n> Live view: {url}"));
                 }
                 handle.send_text(&note, None);
+                if let Some(url) = live_url.as_deref() {
+                    converter::emit_live_view_link(
+                        handle,
+                        url,
+                        "login",
+                        &format!("Login live view ({target})"),
+                        Some(request_id),
+                    );
+                }
             }
             "browser" => {
                 let mut note = String::from(
                     "\n\n> **Browser handoff requested**: T3 Code cannot render Pickle's interactive browser sheet directly. Please complete the browser step inside the Pickle phone app.",
                 );
-                if let Ok(live) = client.get_chat_request_live_view(request_id).await
-                    && let Some(url) = extract_live_view_url(&live)
-                {
+                let live_url = client
+                    .get_chat_request_live_view(request_id)
+                    .await
+                    .ok()
+                    .and_then(|live| extract_live_view_url(&live).map(str::to_owned));
+                if let Some(url) = live_url.as_deref() {
                     note.push_str(&format!("\n> Live view: {url}"));
                 }
                 handle.send_text(&note, None);
+                if let Some(url) = live_url.as_deref() {
+                    converter::emit_live_view_link(
+                        handle,
+                        url,
+                        "browser",
+                        "Pickle browser live view",
+                        Some(request_id),
+                    );
+                }
             }
             "otp" => {
                 let target = if service.is_empty() {
@@ -905,19 +931,38 @@ impl AcpAgent for PickleAcpDriver {
                 .unwrap_or(0);
             let mut max_seq = room_seq;
 
+            if let Some(room) = rooms.iter().find(|r| r.room_id == room_id) {
+                let label = Self::room_label(room);
+                handle.send_session_info(Some(&label), None);
+            }
+
             if let Ok(history) = client.get_history(&room_id).await {
                 max_seq = max_seq.max(history.head_seq);
                 let start = history.messages.len().saturating_sub(20);
                 for item in &history.messages[start..] {
                     max_seq = max_seq.max(item.seq);
-                    let text = clean_pickle_text(item.text.as_deref().unwrap_or(""));
-                    if text.is_empty() {
-                        continue;
-                    }
+                    let body = converter::render_pickle_message(
+                        item.text.as_deref().unwrap_or(""),
+                        item.app_references.as_ref(),
+                    );
+                    let text = match item
+                        .reply_to
+                        .as_ref()
+                        .and_then(converter::format_reply_quote)
+                    {
+                        Some(quote) if !body.is_empty() => format!("{quote}\n\n{body}"),
+                        Some(quote) => quote,
+                        None => body,
+                    };
                     if item.role == "user" {
-                        handle.send_user_text(&text, Some(&item.id));
+                        if !text.is_empty() {
+                            handle.send_user_text(&text, Some(&item.id));
+                        }
                     } else if item.role == "assistant" {
-                        handle.send_text(&text, Some(&item.id));
+                        if !text.is_empty() {
+                            handle.send_text(&text, Some(&item.id));
+                        }
+                        converter::emit_history_attachments(item, &handle, Some(&item.id));
                     }
                 }
             }
@@ -1424,6 +1469,7 @@ impl AcpAgent for PickleAcpDriver {
                                             title,
                                             name: handoff_name,
                                             last_status_text: None,
+                                            last_plan: None,
                                             missing_polls: 0,
                                             finished: false,
                                         },
@@ -1689,7 +1735,7 @@ fn emit_delta(
     msg_id: &str,
     raw: &str,
 ) {
-    let formatted = clean_pickle_text(raw);
+    let formatted = converter::render_pickle_message(raw, None);
     if formatted.is_empty() {
         return;
     }
@@ -1778,16 +1824,36 @@ impl PickleAcpDriver {
             };
 
             h.missing_polls = 0;
-            let status_text = format_handoff_status(
-                state,
-                list_item.and_then(|it| it.phone_status_text.as_deref()),
-                detail
-                    .as_ref()
-                    .and_then(|d| d.latest_log_text.as_deref())
-                    .or_else(|| list_item.and_then(|it| it.latest_log_text.as_deref())),
-                list_item.and_then(|it| it.result_text.as_deref()),
-                list_item.and_then(|it| it.subtitle.as_deref()),
-            );
+
+            if let Some(screen) = detail.as_ref() {
+                let plan = converter::handoff_to_plan_entries(screen);
+                if !plan.is_empty() && h.last_plan.as_ref() != Some(&plan) {
+                    handle.send_plan(&plan);
+                    h.last_plan = Some(plan);
+                }
+            }
+
+            let phone_transcript = match list_item.and_then(|it| it.phone_call_id.as_deref()) {
+                Some(call_id) if !call_id.is_empty() => client
+                    .get_phone_call(call_id)
+                    .await
+                    .ok()
+                    .map(|call| converter::format_phone_call_transcript(&call)),
+                _ => None,
+            };
+
+            let status_text = phone_transcript.unwrap_or_else(|| {
+                format_handoff_status(
+                    state,
+                    list_item.and_then(|it| it.phone_status_text.as_deref()),
+                    detail
+                        .as_ref()
+                        .and_then(|d| d.latest_log_text.as_deref())
+                        .or_else(|| list_item.and_then(|it| it.latest_log_text.as_deref())),
+                    list_item.and_then(|it| it.result_text.as_deref()),
+                    list_item.and_then(|it| it.subtitle.as_deref()),
+                )
+            });
 
             if is_handoff_terminal(state) {
                 h.finished = true;
@@ -1798,14 +1864,20 @@ impl PickleAcpDriver {
                     "completed"
                 };
                 let out = (!status_text.is_empty()).then_some(status_text.as_str());
-                handle.update_tool_call(&h.tc_id, tool_status, out);
+                handle.update_tool_call_rich(&h.tc_id, tool_status, None, out, None);
                 if !status_text.is_empty() {
                     h.last_status_text = Some(status_text);
                 }
             } else if !status_text.is_empty()
                 && h.last_status_text.as_deref() != Some(status_text.as_str())
             {
-                handle.update_tool_call(&h.tc_id, "in_progress", Some(&status_text));
+                handle.update_tool_call_rich(
+                    &h.tc_id,
+                    "in_progress",
+                    None,
+                    Some(&status_text),
+                    None,
+                );
                 h.last_status_text = Some(status_text);
             }
         }
@@ -1834,16 +1906,39 @@ impl PickleAcpDriver {
                 if item.seq > cursor {
                     cursor = item.seq;
                 }
-                if item.role == "assistant"
-                    && let Some(raw) = item.text.as_deref()
-                {
-                    emit_delta(
-                        handle,
-                        emitted_by_msg,
-                        &mut emitted_any_assistant,
-                        &item.id,
-                        raw,
-                    );
+                if item.role == "assistant" {
+                    let already_seen = emitted_by_msg.contains_key(&item.id);
+                    if let Some(raw) = item.text.as_deref() {
+                        let rendered =
+                            converter::render_pickle_message(raw, item.app_references.as_ref());
+                        let formatted = if !already_seen {
+                            match item
+                                .reply_to
+                                .as_ref()
+                                .and_then(converter::format_reply_quote)
+                            {
+                                Some(quote) if !rendered.is_empty() => {
+                                    format!("{quote}\n\n{rendered}")
+                                }
+                                Some(quote) => quote,
+                                None => rendered,
+                            }
+                        } else {
+                            rendered
+                        };
+                        emit_delta(
+                            handle,
+                            emitted_by_msg,
+                            &mut emitted_any_assistant,
+                            &item.id,
+                            &formatted,
+                        );
+                    }
+                    if !already_seen
+                        && converter::emit_history_attachments(item, handle, Some(&item.id)) > 0
+                    {
+                        emitted_any_assistant = true;
+                    }
                 } else if item.role == "subagent"
                     && emit_subagents_completed
                     && seen_subagents.insert(item.id.clone())

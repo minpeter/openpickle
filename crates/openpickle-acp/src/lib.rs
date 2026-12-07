@@ -5,6 +5,7 @@
 //! Zed, Codeg, OpenCode) can stay signed in at the same time.
 
 pub mod acp;
+pub mod converter;
 pub mod driver;
 pub mod format;
 pub mod kakao_callback;
