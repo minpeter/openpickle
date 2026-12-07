@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OpenPickle
+GenericName=Pickle AI Assistant
+Comment=Unofficial native desktop client for Pickle
+Exec=openpickle %u
+Icon=openpickle
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=pickle;ai;assistant;chat;openpickle;
+StartupNotify=true
+StartupWMClass=openpickle
+MimeType=x-scheme-handler/kakao41aae57a320049f89503212f8452b399;

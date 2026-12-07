@@ -1,0 +1,66 @@
+# Maintainer: OpenPickle Contributors
+pkgname=openpickle
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="Unofficial native GPUI desktop app for Pickle (with Omarchy support)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/junhoyeo/openpickle"
+license=('MIT')
+depends=(
+  'wayland'
+  'libxkbcommon'
+  'vulkan-icd-loader'
+  'fontconfig'
+  'xdg-utils'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'pkgconf'
+  'git'
+)
+optdepends=(
+  'omarchy: automatic live theme sync via ~/.local/state/omarchy/current/theme/colors.toml'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p openpickle-desktop
+}
+
+check() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen -p openpickle-api
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -Dm755 "target/release/openpickle" "${pkgdir}/usr/bin/openpickle"
+
+  install -Dm644 "crates/openpickle-desktop/linux/openpickle.desktop" \
+    "${pkgdir}/usr/share/applications/openpickle.desktop"
+  install -Dm644 "crates/openpickle-desktop/macos/AppIcon.png" \
+    "${pkgdir}/usr/share/icons/hicolor/512x512/apps/openpickle.png"
+
+  install -Dm755 "crates/openpickle-desktop/linux/omarchy/theme-set-openpickle" \
+    "${pkgdir}/usr/share/openpickle/omarchy/theme-set-openpickle"
+  install -Dm644 "crates/openpickle-desktop/linux/omarchy/openpickle.lua" \
+    "${pkgdir}/usr/share/openpickle/omarchy/openpickle.lua"
+  install -Dm755 "crates/openpickle-desktop/linux/install-omarchy.sh" \
+    "${pkgdir}/usr/share/openpickle/omarchy/install.sh"
+
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

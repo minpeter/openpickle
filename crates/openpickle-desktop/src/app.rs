@@ -44,8 +44,10 @@ use crate::{
 };
 
 #[cfg(not(windows))]
+#[cfg(not(target_os = "linux"))]
 const UNREGISTERED_KAKAO_CALLBACK: &str = "Could not register the Kakao callback. Install and launch OpenPickle.app on macOS 12 or later, then try again.";
 #[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 const UNREGISTERED_KAKAO_CALLBACK: &str =
     "Could not register OpenPickle for the Kakao callback in the Windows registry.";
 
@@ -267,80 +269,90 @@ impl Shell {
                 if let Screen::Login(login) = &self.screen
                     && login.read(cx).is_kakao_attempt(attempt)
                 {
-                    let login = login.downgrade();
-                    let commands = self.commands.clone();
-                    let scheme = crate::kakao_callback::scheme();
-                    #[cfg(target_os = "macos")]
+                    #[cfg(target_os = "linux")]
                     {
-                        let (sender, receiver) = futures::channel::oneshot::channel();
-                        if crate::asweb::start(
-                            &url,
-                            scheme,
-                            Box::new(move |result| {
-                                sender.send(result).ok();
-                            }),
-                        )
-                        .is_ok()
-                        {
-                            cx.spawn_in(window, async move |this, cx| {
-                                let Ok(result) = receiver.await else {
-                                    return;
-                                };
-                                this.update_in(cx, |_, window, cx| {
-                                    login
-                                        .update(cx, |login, cx| {
-                                            if !login.is_kakao_attempt(attempt) {
-                                                return;
-                                            }
-                                            match result {
-                                                Ok(url) => {
-                                                    cx.activate(true);
-                                                    window.activate_window();
-                                                    commands
-                                                        .send(Command::CompleteKakao {
-                                                            redirect_or_code: url,
-                                                        })
-                                                        .ok();
-                                                }
-                                                Err(error) => {
-                                                    commands.send(Command::CancelKakao).ok();
-                                                    if error == "cancelled" {
-                                                        login.kakao_cancelled(cx);
-                                                    } else {
-                                                        login.failed(error, cx);
-                                                    }
-                                                }
-                                            }
-                                        })
-                                        .ok();
-                                })
-                                .ok();
-                            })
-                            .detach();
-                            return;
+                        let _ = crate::kakao_linux::register_scheme();
+                        if crate::kakao_linux::open_browser(&url).is_err() {
+                            cx.open_url(&url);
                         }
                     }
-                    #[cfg(not(windows))]
-                    let registration = cx.register_url_scheme(scheme);
-                    #[cfg(windows)]
-                    let registration = Task::ready(crate::kakao_callback::register(scheme));
-                    cx.spawn(async move |_, cx| {
-                        let registered = registration.await.is_ok();
-                        login
-                            .update(cx, |login, cx| {
-                                if !login.is_kakao_attempt(attempt) {
-                                    return;
-                                }
-                                if registered {
-                                    cx.open_url(&url);
-                                } else {
-                                    commands.send(Command::CancelKakao).ok();
-                                    login.failed(UNREGISTERED_KAKAO_CALLBACK, cx);
-                                }
-                            })
-                            .ok();
-                    })
-                    .detach();
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let login = login.downgrade();
+                        let commands = self.commands.clone();
+                        let scheme = crate::kakao_callback::scheme();
+                        #[cfg(target_os = "macos")]
+                        {
+                            let (sender, receiver) = futures::channel::oneshot::channel();
+                            if crate::asweb::start(
+                                &url,
+                                scheme,
+                                Box::new(move |result| {
+                                    sender.send(result).ok();
+                                }),
+                            )
+                            .is_ok()
+                            {
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let Ok(result) = receiver.await else {
+                                        return;
+                                    };
+                                    this.update_in(cx, |_, window, cx| {
+                                        login
+                                            .update(cx, |login, cx| {
+                                                if !login.is_kakao_attempt(attempt) {
+                                                    return;
+                                                }
+                                                match result {
+                                                    Ok(url) => {
+                                                        cx.activate(true);
+                                                        window.activate_window();
+                                                        commands
+                                                            .send(Command::CompleteKakao {
+                                                                redirect_or_code: url,
+                                                            })
+                                                            .ok();
+                                                    }
+                                                    Err(error) => {
+                                                        commands.send(Command::CancelKakao).ok();
+                                                        if error == "cancelled" {
+                                                            login.kakao_cancelled(cx);
+                                                        } else {
+                                                            login.failed(error, cx);
+                                                        }
+                                                    }
+                                                }
+                                            })
+                                            .ok();
+                                    })
+                                    .ok();
+                                })
+                                .detach();
+                                return;
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        let registration = cx.register_url_scheme(scheme);
+                        #[cfg(windows)]
+                        let registration = Task::ready(crate::kakao_callback::register(scheme));
+                        cx.spawn(async move |_, cx| {
+                            let registered = registration.await.is_ok();
+                            login
+                                .update(cx, |login, cx| {
+                                    if !login.is_kakao_attempt(attempt) {
+                                        return;
+                                    }
+                                    if registered {
+                                        cx.open_url(&url);
+                                    } else {
+                                        commands.send(Command::CancelKakao).ok();
+                                        login.failed(UNREGISTERED_KAKAO_CALLBACK, cx);
+                                    }
+                                })
+                                .ok();
+                        })
+                        .detach();
+                    }
                 }
             }
             Update::KakaoPhoneVerificationRequired { attempt } => {

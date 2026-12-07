@@ -1,0 +1,15 @@
+#!/bin/bash
+# Omarchy theme-set hook for OpenPickle.
+# Install with: omarchy-hook-install theme-set theme-set-openpickle
+# (or copy to ~/.config/omarchy/hooks/theme-set.d/openpickle and chmod +x).
+#
+# OpenPickle reads $XDG_STATE_HOME/omarchy/current/theme/colors.toml
+# (falling back to $XDG_CONFIG_HOME/omarchy/current/theme/colors.toml)
+# and also polls for changes; invoking `openpickle --reload-theme` triggers
+# an immediate repaint over OpenPickle's private per-user IPC socket.
+
+set -euo pipefail
+
+if command -v openpickle >/dev/null 2>&1; then
+  openpickle --reload-theme 2>/dev/null || true
+fi

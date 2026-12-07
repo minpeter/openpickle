@@ -71,6 +71,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
         ))),
         window_min_size: Some(size(px(380.), px(560.))),
         titlebar: Some(titlebar_options()),
+        app_id: Some("openpickle".into()),
         ..Default::default()
     }
 }

@@ -46,9 +46,14 @@ servers the iOS app does, with your own account.
   and Select All. Select All includes loaded messages beyond what is on screen.
 - **Cached chat.** For a returning session, the app can show cached messages before the
   network refresh. See [what the gallery benchmark measures](#speed).
-- **Its own sign-in.** Sign in with your phone number and a texted code. On macOS, the app also
-  offers [Continue with Kakao](crates/openpickle-desktop/README.md#kakao-sign-in-on-macos).
-  The app gets a separate login session, so your phone stays signed in.
+- **Its own sign-in.** Sign in with your phone number and a texted code. On macOS and Linux,
+  the app also offers [Continue with Kakao](crates/openpickle-desktop/README.md#kakao-sign-in-on-macos)
+  (with a redirect URL paste fallback). The app gets a separate login session, so your phone stays
+  signed in.
+- **Linux & Omarchy support.** Native Wayland (`app_id = "openpickle"`), automatic dark & light
+  [Omarchy](https://omarchy.org) `colors.toml` live theme sync, single-instance Kakao OAuth
+  callback handoff over a private Unix socket, and Arch/Omarchy packaging. See
+  [`crates/openpickle-desktop/linux/README.md`](crates/openpickle-desktop/linux/README.md).
 
 <p align="center">
   <img src="docs/screenshots/phone-card.png" alt="A call Pickle placed for you: its card in the chat, over the end of the transcript" height="540" />
@@ -92,11 +97,12 @@ Match the release version to the filename. For v1.1.0, the packaging scripts pro
 | Apple Silicon Mac | `OpenPickle-1.1.0-arm64.dmg` |
 | Intel Mac | `OpenPickle-1.1.0-x86_64.dmg` |
 | Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.1.0-windows-x86_64.zip` |
+| Linux x86-64 (Arch / Omarchy / Wayland) | `OpenPickle-1.1.0-linux-x86_64.tar.gz` |
 
 The Windows release check opens a window from the unpacked executable. It does not test
 sign-in, Korean input or other in-app workflows. The [v1.0.0](https://github.com/junhoyeo/openpickle/releases/tag/v1.0.0)
 Intel build was launched under Rosetta, not on Intel hardware. The release workflow does not
-build Windows ARM64 or Linux packages.
+build Windows ARM64 or Linux ARM64 packages.
 
 On macOS, drag OpenPickle to Applications. The app is ad hoc signed and is not notarized. On its
 first launch, Control-click OpenPickle in Finder, choose **Open**, then confirm **Open**. If macOS
@@ -114,6 +120,9 @@ stable Rust (1.98 was used). To build a package from the repository root:
 - **Windows:** In PowerShell, run `.\crates\openpickle-desktop\windows\package.ps1` to build an
   x86-64 zip in `target/windows/`. The build uses the MSVC Rust target and needs `fxc.exe` from
   the Windows SDK.
+- **Linux / Omarchy:** Run `./crates/openpickle-desktop/linux/package.sh` to build a tarball in
+  `target/linux/`, or run `./crates/openpickle-desktop/linux/install-omarchy.sh` to install the
+  binary, `.desktop` entry, Kakao URL scheme handler, and Omarchy `theme-set` hook in one step.
 
 ## Speed
 
@@ -151,7 +160,7 @@ The notes on the API (endpoints, phone sign-in, login sessions, the event stream
 
 | Path | What it is |
 | --- | --- |
-| [`crates/openpickle-desktop`](crates/openpickle-desktop/README.md) | The native app: GPUI views, a backend thread for network and disk work, and macOS and Windows packaging. |
+| [`crates/openpickle-desktop`](crates/openpickle-desktop/README.md) | The native app: GPUI views, a backend thread for network and disk work, live Omarchy theming, and macOS, Windows, and Linux packaging. |
 | [`crates/openpickle-api`](crates/openpickle-api/) | The Rust SDK used by the desktop app, including SMS and Kakao login, session refresh, chat and events, attachments, task handoffs, and phone-call transcript and end-call requests. |
 | [`ts/`](ts/README.md) | The TypeScript SDK, a smaller Bun CLI with SMS-only login, and the API notes. |
 | [`skills/pickle-sessions`](skills/pickle-sessions/SKILL.md) | A read-only agent skill for searching the desktop app's local conversation cache. |
